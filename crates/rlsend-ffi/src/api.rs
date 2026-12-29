@@ -129,6 +129,7 @@ struct Engine {
     port: u16,
     live_out_dir: Arc<std::sync::RwLock<PathBuf>>,
     discovery: Mutex<Option<DiscoveryHandle>>,
+    lan_ips_cache: Mutex<(std::time::Instant, Vec<String>)>,
     shared: Arc<Mutex<SharedState>>,
 }
 
@@ -168,8 +169,17 @@ fn empty_snapshot() -> EngineSnapshot {
     }
 }
 
+fn cached_lan_ips(engine: &Engine) -> Vec<String> {
+    let mut cache = engine.lan_ips_cache.lock().unwrap();
+    if cache.0.elapsed() >= std::time::Duration::from_secs(2) || cache.1.is_empty() {
+        cache.1 = local_lan_ips().into_iter().map(|ip| ip.to_string()).collect();
+        cache.0 = std::time::Instant::now();
+    }
+    cache.1.clone()
+}
+
 fn build_snapshot(engine: &Engine) -> EngineSnapshot {
-    let lan_ips: Vec<String> = local_lan_ips().into_iter().map(|ip| ip.to_string()).collect();
+    let lan_ips = cached_lan_ips(engine);
     let fp_hex = hex_encode(&engine.id.fingerprint);
     let st = engine.shared.lock().unwrap();
     let pairing_uri = encode_pairing_uri(
@@ -395,6 +405,10 @@ pub fn init_engine(
         port,
         live_out_dir,
         discovery: Mutex::new(Some(disc)),
+        lan_ips_cache: Mutex::new((
+            std::time::Instant::now(),
+            local_lan_ips().into_iter().map(|ip| ip.to_string()).collect(),
+        )),
         shared,
     };
     let _ = evt_tx;
@@ -618,4 +632,15 @@ pub fn cancel_transfer() {
         st.progress = None;
         st.last_status = Some("Transfer cancelled".into());
     }
+}
+
+pub(crate) fn cancel_item_prefix(prefix: &str) -> bool {
+    if let Some(eng) = ENGINE.get() {
+        let st = eng.shared.lock().unwrap();
+        if let Some(ctrl) = &st.active_control {
+            ctrl.cancel_rel_prefix(prefix);
+            return true;
+        }
+    }
+    false
 }

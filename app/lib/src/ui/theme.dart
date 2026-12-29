@@ -1,31 +1,47 @@
 import 'package:flutter/material.dart';
 
-/// RLSend Flat Design tokens derived from the UI/UX Pro Max design system:
-/// clean 2D surfaces, hairline borders, zero heavy shadows, folder blue + file amber.
+/// Warm Graphite & Signal Teal design tokens for rlsend.
+/// Neutral stone/carbon surfaces let file-type icons and transfer status carry the color.
 abstract final class RlsendColors {
   // Brand & semantic accents
-  static const Color primary = Color(0xFF2563EB); // Folder / primary action blue
-  static const Color primaryHover = Color(0xFF1D4ED8);
-  static const Color secondary = Color(0xFF3B82F6);
-  static const Color amber = Color(0xFFD97706); // File / paused accent amber
-  static const Color success = Color(0xFF059669); // Completed / trusted emerald
-  static const Color destructive = Color(0xFFDC2626); // Cancel / reject / remove
+  static const Color primaryLight = Color(0xFF0D9488); // Signal teal (light mode)
+  static const Color primaryDark = Color(0xFF14B8A6); // Signal teal (dark mode)
+  static const Color primary = Color(0xFF0D9488); // Default accent
+  static const Color onPrimaryDark = Color(0xFF042421);
+  static const Color secondary = Color(0xFF2DD4BF);
+  static const Color amber = Color(0xFFD99B16); // Paused / warning
+  static const Color amberDark = Color(0xFFEAB308);
+  static const Color success = Color(0xFF16A34A); // Completed / trusted
+  static const Color successDark = Color(0xFF22C55E);
+  static const Color destructive = Color(0xFFE11D48); // Cancel / reject / remove
+  static const Color destructiveDark = Color(0xFFFB7185);
 
-  // Light palette
-  static const Color lightBg = Color(0xFFF8FAFC);
+  // Light palette (warm paper)
+  static const Color lightBg = Color(0xFFF6F5F2);
   static const Color lightSurface = Color(0xFFFFFFFF);
-  static const Color lightMuted = Color(0xFFF1F5FD);
-  static const Color lightBorder = Color(0xFFE4ECFC);
-  static const Color lightFg = Color(0xFF0F172A);
-  static const Color lightMutedFg = Color(0xFF475569);
+  static const Color lightMuted = Color(0xFFEFEEEA);
+  static const Color lightBorder = Color(0xFFDFDDD7);
+  static const Color lightFg = Color(0xFF141517);
+  static const Color lightMutedFg = Color(0xFF5E616A);
 
-  // Dark palette
-  static const Color darkBg = Color(0xFF0B1120);
-  static const Color darkSurface = Color(0xFF111827);
-  static const Color darkMuted = Color(0xFF1E293B);
-  static const Color darkBorder = Color(0xFF1F2D45);
-  static const Color darkFg = Color(0xFFF1F5F9);
-  static const Color darkMutedFg = Color(0xFF94A3B8);
+  // Dark palette (warm graphite)
+  static const Color darkBg = Color(0xFF0E0F10);
+  static const Color darkSurface = Color(0xFF16171A);
+  static const Color darkMuted = Color(0xFF1E2024);
+  static const Color darkBorder = Color(0xFF2A2D33);
+  static const Color darkFg = Color(0xFFF4F4F5);
+  static const Color darkMutedFg = Color(0xFF9A9FA8);
+
+  static Color accent(Brightness b) =>
+      b == Brightness.dark ? primaryDark : primaryLight;
+  static Color onAccent(Brightness b) =>
+      b == Brightness.dark ? onPrimaryDark : Colors.white;
+  static Color warningColor(Brightness b) =>
+      b == Brightness.dark ? amberDark : amber;
+  static Color successColor(Brightness b) =>
+      b == Brightness.dark ? successDark : success;
+  static Color dangerColor(Brightness b) =>
+      b == Brightness.dark ? destructiveDark : destructive;
 
   static Color border(Brightness b) =>
       b == Brightness.dark ? darkBorder : lightBorder;
@@ -40,7 +56,7 @@ abstract final class RlsendColors {
   static Color fg(Brightness b) => b == Brightness.dark ? darkFg : lightFg;
 
   static Color softTint(Color base, Brightness b) =>
-      base.withValues(alpha: b == Brightness.dark ? 0.18 : 0.11);
+      base.withValues(alpha: b == Brightness.dark ? 0.16 : 0.11);
 }
 
 ThemeData buildRlsendTheme(Brightness brightness) {
@@ -51,25 +67,32 @@ ThemeData buildRlsendTheme(Brightness brightness) {
   final border = RlsendColors.border(brightness);
   final fg = RlsendColors.fg(brightness);
   final mutedFg = RlsendColors.mutedFg(brightness);
+  final accent = RlsendColors.accent(brightness);
+  final onAccent = RlsendColors.onAccent(brightness);
+  final warning = RlsendColors.warningColor(brightness);
+  final danger = RlsendColors.dangerColor(brightness);
 
   final scheme = ColorScheme(
     brightness: brightness,
-    primary: RlsendColors.primary,
-    onPrimary: Colors.white,
-    primaryContainer: RlsendColors.softTint(RlsendColors.primary, brightness),
-    onPrimaryContainer: isDark ? const Color(0xFF93C5FD) : const Color(0xFF1E3A8A),
-    secondary: RlsendColors.secondary,
-    onSecondary: Colors.white,
+    primary: accent,
+    onPrimary: onAccent,
+    primaryContainer: RlsendColors.softTint(accent, brightness),
+    onPrimaryContainer:
+        isDark ? const Color(0xFF5EEAD4) : const Color(0xFF115E59),
+    secondary: isDark ? const Color(0xFF38BDF8) : const Color(0xFF0284C7),
+    onSecondary: isDark ? const Color(0xFF082F49) : Colors.white,
     secondaryContainer: muted,
     onSecondaryContainer: fg,
-    tertiary: RlsendColors.amber,
-    onTertiary: Colors.white,
-    tertiaryContainer: RlsendColors.softTint(RlsendColors.amber, brightness),
-    onTertiaryContainer: isDark ? const Color(0xFFFCD34D) : const Color(0xFF92400E),
-    error: RlsendColors.destructive,
-    onError: Colors.white,
-    errorContainer: RlsendColors.softTint(RlsendColors.destructive, brightness),
-    onErrorContainer: isDark ? const Color(0xFFFCA5A5) : const Color(0xFF991B1B),
+    tertiary: warning,
+    onTertiary: isDark ? const Color(0xFF1E1904) : Colors.white,
+    tertiaryContainer: RlsendColors.softTint(warning, brightness),
+    onTertiaryContainer:
+        isDark ? const Color(0xFFFDE047) : const Color(0xFF854D0E),
+    error: danger,
+    onError: isDark ? const Color(0xFF2B0710) : Colors.white,
+    errorContainer: RlsendColors.softTint(danger, brightness),
+    onErrorContainer:
+        isDark ? const Color(0xFFFDA4AF) : const Color(0xFF9F1239),
     surface: surface,
     onSurface: fg,
     onSurfaceVariant: mutedFg,
@@ -79,15 +102,15 @@ ThemeData buildRlsendTheme(Brightness brightness) {
     scrim: Colors.black54,
     inverseSurface: isDark ? RlsendColors.lightSurface : RlsendColors.darkSurface,
     onInverseSurface: isDark ? RlsendColors.lightFg : RlsendColors.darkFg,
-    inversePrimary: const Color(0xFF60A5FA),
+    inversePrimary: accent,
   );
 
   final btnShape = RoundedRectangleBorder(
     borderRadius: BorderRadius.circular(10),
   );
-  const btnPadding = EdgeInsets.symmetric(horizontal: 18, vertical: 12);
-  const minBtnSize = Size(0, 44);
-  const btnText = TextStyle(fontSize: 14, fontWeight: FontWeight.w600);
+  const btnPadding = EdgeInsets.symmetric(horizontal: 16, vertical: 11);
+  const minBtnSize = Size(0, 42);
+  const btnText = TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600);
 
   return ThemeData(
     useMaterial3: true,
@@ -130,30 +153,30 @@ ThemeData buildRlsendTheme(Brightness brightness) {
         minimumSize: minBtnSize,
         padding: btnPadding,
         shape: btnShape,
-        side: BorderSide(color: border, width: 1.25),
+        side: BorderSide(color: border, width: 1.15),
         foregroundColor: fg,
-        backgroundColor: surface,
+        backgroundColor: Colors.transparent,
         textStyle: btnText,
       ),
     ),
     textButtonTheme: TextButtonThemeData(
       style: TextButton.styleFrom(
-        minimumSize: const Size(0, 40),
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        minimumSize: const Size(0, 38),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
         shape: btnShape,
         textStyle: btnText,
       ),
     ),
     iconButtonTheme: IconButtonThemeData(
       style: IconButton.styleFrom(
-        minimumSize: const Size(42, 42),
+        minimumSize: const Size(38, 38),
         shape: btnShape,
       ),
     ),
     inputDecorationTheme: InputDecorationTheme(
       filled: true,
       fillColor: isDark ? RlsendColors.darkBg : RlsendColors.lightBg,
-      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
       border: OutlineInputBorder(
         borderRadius: BorderRadius.circular(10),
         borderSide: BorderSide(color: border),
@@ -164,16 +187,24 @@ ThemeData buildRlsendTheme(Brightness brightness) {
       ),
       focusedBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(10),
-        borderSide: const BorderSide(color: RlsendColors.primary, width: 1.6),
+        borderSide: BorderSide(color: accent, width: 1.5),
+      ),
+    ),
+    scrollbarTheme: ScrollbarThemeData(
+      thumbVisibility: WidgetStateProperty.all(true),
+      thickness: WidgetStateProperty.all(5),
+      radius: const Radius.circular(999),
+      thumbColor: WidgetStateProperty.all(
+        mutedFg.withValues(alpha: isDark ? 0.35 : 0.4),
       ),
     ),
     navigationRailTheme: NavigationRailThemeData(
       backgroundColor: surface,
-      indicatorColor: RlsendColors.softTint(RlsendColors.primary, brightness),
-      selectedIconTheme: const IconThemeData(color: RlsendColors.primary),
-      unselectedIconTheme: IconThemeData(color: mutedFg),
-      selectedLabelTextStyle: const TextStyle(
-        color: RlsendColors.primary,
+      indicatorColor: RlsendColors.softTint(accent, brightness),
+      selectedIconTheme: IconThemeData(color: accent, size: 22),
+      unselectedIconTheme: IconThemeData(color: mutedFg, size: 22),
+      selectedLabelTextStyle: TextStyle(
+        color: accent,
         fontWeight: FontWeight.w600,
         fontSize: 12,
       ),
@@ -187,13 +218,17 @@ ThemeData buildRlsendTheme(Brightness brightness) {
       backgroundColor: surface,
       elevation: 0,
       surfaceTintColor: Colors.transparent,
-      indicatorColor: RlsendColors.softTint(RlsendColors.primary, brightness),
+      indicatorColor: RlsendColors.softTint(accent, brightness),
+      iconTheme: WidgetStateProperty.resolveWith((states) {
+        final selected = states.contains(WidgetState.selected);
+        return IconThemeData(color: selected ? accent : mutedFg, size: 22);
+      }),
       labelTextStyle: WidgetStateProperty.resolveWith((states) {
         final selected = states.contains(WidgetState.selected);
         return TextStyle(
           fontSize: 12,
           fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-          color: selected ? RlsendColors.primary : mutedFg,
+          color: selected ? accent : mutedFg,
         );
       }),
     ),
@@ -207,21 +242,21 @@ ThemeData buildRlsendTheme(Brightness brightness) {
         fontSize: 20,
         fontWeight: FontWeight.w700,
         color: fg,
-        letterSpacing: -0.3,
+        letterSpacing: -0.35,
       ),
       titleMedium: TextStyle(
         fontSize: 15,
         fontWeight: FontWeight.w600,
         color: fg,
-        letterSpacing: -0.1,
+        letterSpacing: -0.15,
       ),
       titleSmall: TextStyle(
         fontSize: 14,
         fontWeight: FontWeight.w600,
         color: fg,
       ),
-      bodyMedium: TextStyle(fontSize: 14, height: 1.45, color: fg),
-      bodySmall: TextStyle(fontSize: 12.5, height: 1.4, color: mutedFg),
+      bodyMedium: TextStyle(fontSize: 13.5, height: 1.45, color: fg),
+      bodySmall: TextStyle(fontSize: 12, height: 1.38, color: mutedFg),
     ),
   );
 }

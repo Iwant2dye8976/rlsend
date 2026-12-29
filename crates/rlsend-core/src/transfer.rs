@@ -105,6 +105,7 @@ struct ProgressTracker {
     done_bytes: u64,
     total_bytes: u64,
     done_files: usize,
+    cancelled: HashSet<u32>,
 }
 
 impl ProgressTracker {
@@ -143,10 +144,14 @@ impl ProgressTracker {
             done_bytes,
             total_bytes,
             done_files,
+            cancelled: HashSet::new(),
         }
     }
 
     fn record_chunk(&mut self, file_id: u32, delta_bytes: u64, completed_file: bool) -> bool {
+        if self.cancelled.contains(&file_id) {
+            return false;
+        }
         let mut just_completed = false;
         if let Some(fp) = self.files.get_mut(&file_id) {
             fp.done_bytes = fp.done_bytes.saturating_add(delta_bytes).min(fp.total_bytes);
@@ -159,6 +164,20 @@ impl ProgressTracker {
         }
         self.done_bytes = self.done_bytes.saturating_add(delta_bytes).min(self.total_bytes);
         just_completed
+    }
+
+    fn record_cancelled(&mut self, file_id: u32) -> bool {
+        if !self.cancelled.insert(file_id) {
+            return false;
+        }
+        if let Some(fp) = self.files.get_mut(&file_id)
+            && !fp.completed
+        {
+            self.done_bytes = self.done_bytes.saturating_sub(fp.done_bytes);
+            self.total_bytes = self.total_bytes.saturating_sub(fp.total_bytes);
+            return true;
+        }
+        false
     }
 
     fn maybe_emit(&mut self, tx: &mpsc::UnboundedSender<EngineEvent>, force: bool) {
@@ -188,7 +207,7 @@ impl ProgressTracker {
             done_bytes: self.done_bytes,
             total_bytes: self.total_bytes,
             done_files: self.done_files,
-            total_files: self.order.len(),
+            total_files: self.order.len().saturating_sub(self.cancelled.len()),
             bytes_per_sec,
             eta_secs,
             files,
@@ -207,13 +226,20 @@ pub type ApprovalFn = Arc<
 pub struct TransferControl {
     pause_tx: watch::Sender<bool>,
     cancel_tx: watch::Sender<bool>,
+    cancelled_files: Arc<std::sync::Mutex<HashSet<u32>>>,
+    cancelled_prefixes: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl Default for TransferControl {
     fn default() -> Self {
         let (pause_tx, _) = watch::channel(false);
         let (cancel_tx, _) = watch::channel(false);
-        Self { pause_tx, cancel_tx }
+        Self {
+            pause_tx,
+            cancel_tx,
+            cancelled_files: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            cancelled_prefixes: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }
     }
 }
 
@@ -224,6 +250,36 @@ impl TransferControl {
 
     pub fn cancel(&self) {
         self.cancel_tx.send_replace(true);
+    }
+
+    pub fn cancel_file_id(&self, file_id: u32) {
+        self.cancelled_files.lock().unwrap().insert(file_id);
+    }
+
+    /// Cancel a standalone file or an entire folder prefix (relative path using `/` or `\`).
+    pub fn cancel_rel_prefix(&self, prefix: &str) {
+        let norm = prefix.replace('\\', "/").trim_matches('/').to_string();
+        if norm.is_empty() {
+            return;
+        }
+        let mut prefixes = self.cancelled_prefixes.lock().unwrap();
+        if !prefixes.contains(&norm) {
+            prefixes.push(norm);
+        }
+    }
+
+    pub fn is_file_cancelled(&self, file_id: u32, rel_path: &str) -> bool {
+        if self.cancelled_files.lock().unwrap().contains(&file_id) {
+            return true;
+        }
+        let norm = rel_path.replace('\\', "/");
+        let prefixes = self.cancelled_prefixes.lock().unwrap();
+        prefixes.iter().any(|p| {
+            norm == *p
+                || norm
+                    .strip_prefix(p.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -334,6 +390,7 @@ struct FileRecvState {
     dirty_chunks: u32,
     last_persist: Instant,
     finalized: bool,
+    cancelled: bool,
 }
 
 struct ActiveSession {
@@ -571,8 +628,10 @@ pub async fn send_files(id: &DeviceIdentity, opts: SendOptions) -> Result<SendSt
     };
     let mut tracker_entries = Vec::with_capacity(items.len());
     let mut remaining_chunks_per_file: HashMap<u32, usize> = HashMap::new();
+    let mut file_rel_paths: HashMap<u32, String> = HashMap::with_capacity(items.len());
 
     for (meta, path) in &items {
+        file_rel_paths.insert(meta.id, meta.rel_path.clone());
         let resume = resume_map.get(&meta.id);
         if resume.map(|r| r.skip).unwrap_or(false) {
             tracker_entries.push((meta.id, meta.rel_path.clone(), meta.size, true));
@@ -597,6 +656,7 @@ pub async fn send_files(id: &DeviceIdentity, opts: SendOptions) -> Result<SendSt
         tracker_entries.push((meta.id, meta.rel_path.clone(), meta.size, file_remaining == 0));
     }
 
+    let mut cancelled_count = 0usize;
     if !queue.is_empty() {
         let worker_count = opts.streams.max(1).min(queue.len());
         let tracker = opts.events.as_ref().map(|tx| {
@@ -610,6 +670,8 @@ pub async fn send_files(id: &DeviceIdentity, opts: SendOptions) -> Result<SendSt
         });
         let remaining_chunks = Arc::new(Mutex::new(remaining_chunks_per_file));
         let queue = Arc::new(Mutex::new(queue));
+        let file_rel_paths = Arc::new(file_rel_paths);
+        let notified_cancelled = Arc::new(Mutex::new(HashSet::<u32>::new()));
         let limiter = opts
             .max_bytes_per_sec
             .filter(|&v| v > 0)
@@ -623,6 +685,8 @@ pub async fn send_files(id: &DeviceIdentity, opts: SendOptions) -> Result<SendSt
             let dev = opts.device_name.clone();
             let token = session_token.clone();
             let queue = queue.clone();
+            let file_rel_paths = file_rel_paths.clone();
+            let notified_cancelled = notified_cancelled.clone();
             let compress = opts.compress;
             let limiter = limiter.clone();
             let control = control.clone();
@@ -653,6 +717,28 @@ pub async fn send_files(id: &DeviceIdentity, opts: SendOptions) -> Result<SendSt
                     let Some((file_id, path, chunk_idx, raw_len)) = job else {
                         break;
                     };
+                    let rel = file_rel_paths
+                        .get(&file_id)
+                        .map(|s| s.as_str())
+                        .unwrap_or("");
+                    if control
+                        .as_ref()
+                        .is_some_and(|c| c.is_file_cancelled(file_id, rel))
+                    {
+                        if notified_cancelled.lock().await.insert(file_id) {
+                            write_frame(&mut ws, &Frame::CancelFile(file_id)).await?;
+                            if let (Some(tx), Some(tracker)) = (&events, &tracker) {
+                                let mut t = tracker.lock().await;
+                                if t.record_cancelled(file_id) {
+                                    t.maybe_emit(tx, true);
+                                }
+                            }
+                        }
+                        if let Some(rem) = remaining_chunks.lock().await.get_mut(&file_id) {
+                            *rem = rem.saturating_sub(1);
+                        }
+                        continue;
+                    }
                     let f = match open_files.get_mut(&file_id) {
                         Some(existing) => existing,
                         None => {
@@ -667,20 +753,29 @@ pub async fn send_files(id: &DeviceIdentity, opts: SendOptions) -> Result<SendSt
                         .await?;
                     let mut raw = vec![0u8; raw_len as usize];
                     f.read_exact(&mut raw).await?;
-                    let hash = *blake3::hash(&raw).as_bytes();
-                    let (data, compressed) =
-                        if compress && !is_incompressible(&path) && !skip_compress.contains(&file_id) {
-                            match zstd::bulk::compress(&raw, 1) {
-                                Ok(z) if z.len() < raw.len() * 19 / 20 => (z, true),
-                                _ => {
-                                    // Stop retrying zstd on this file once a chunk fails to compress meaningfully.
-                                    skip_compress.insert(file_id);
-                                    (raw, false)
+                    let try_compress =
+                        compress && !is_incompressible(&path) && !skip_compress.contains(&file_id);
+                    // Offload CPU-heavy hashing and compression so Tokio async workers stay free for discovery & UI.
+                    let (hash, data, compressed, stop_compress) =
+                        tokio::task::spawn_blocking(move || {
+                            let hash = *blake3::hash(&raw).as_bytes();
+                            if try_compress {
+                                match zstd::bulk::compress(&raw, 1) {
+                                    Ok(z) if z.len() < raw.len() * 19 / 20 => {
+                                        (hash, z, true, false)
+                                    }
+                                    _ => (hash, raw, false, true),
                                 }
+                            } else {
+                                (hash, raw, false, false)
                             }
-                        } else {
-                            (raw, false)
-                        };
+                        })
+                        .await
+                        .context("chunk hash/compress task failed")?;
+                    if stop_compress {
+                        // Stop retrying zstd on this file once a chunk fails to compress meaningfully.
+                        skip_compress.insert(file_id);
+                    }
                     if let Some(lim) = &limiter {
                         lim.acquire(data.len() as u64).await;
                     }
@@ -732,6 +827,7 @@ pub async fn send_files(id: &DeviceIdentity, opts: SendOptions) -> Result<SendSt
         for h in handles {
             stats.bytes_sent += h.await.context("worker panicked")??;
         }
+        cancelled_count = notified_cancelled.lock().await.len();
     }
 
     write_frame(
@@ -749,7 +845,7 @@ pub async fn send_files(id: &DeviceIdentity, opts: SendOptions) -> Result<SendSt
                 let _ = tx.send(EngineEvent::Completed {
                     direction: TransferDirection::Send,
                     peer_name: opts.addr.clone(),
-                    files: stats.files,
+                    files: stats.files.saturating_sub(cancelled_count),
                     bytes: stats.bytes_raw,
                 });
             }
@@ -1036,6 +1132,7 @@ async fn handle_control(
                     dirty_chunks: 0,
                     last_persist: Instant::now(),
                     finalized: false,
+                    cancelled: false,
                 };
                 if already_done {
                     finalize_file(&mut state).await?;
@@ -1092,9 +1189,14 @@ async fn handle_control(
             let res = match read_frame(&mut stream).await {
                 Ok(Frame::Done(d)) if d.ok => {
                     let mut missing = 0usize;
+                    let mut cancelled_count = 0usize;
+                    let mut cancelled_bytes = 0u64;
                     for f in session.files.values() {
                         let st = f.lock().await;
-                        if !st.finalized {
+                        if st.cancelled {
+                            cancelled_count += 1;
+                            cancelled_bytes = cancelled_bytes.saturating_add(st.size);
+                        } else if !st.finalized {
                             missing += 1;
                         }
                     }
@@ -1103,8 +1205,8 @@ async fn handle_control(
                             let _ = tx.send(EngineEvent::Completed {
                                 direction: TransferDirection::Receive,
                                 peer_name: peer_name.clone(),
-                                files: offer_count,
-                                bytes: offer_bytes,
+                                files: offer_count.saturating_sub(cancelled_count),
+                                bytes: offer_bytes.saturating_sub(cancelled_bytes),
                             });
                         }
                         write_frame(
@@ -1161,7 +1263,7 @@ async fn handle_worker(
         if matches!(frame, Frame::Done(_)) {
             for file_arc in session.files.values() {
                 let mut st = file_arc.lock().await;
-                if !st.finalized && st.dirty_chunks > 0 {
+                if !st.finalized && !st.cancelled && st.dirty_chunks > 0 {
                     persist_state(&mut st, session.chunk_size).await?;
                 }
             }
@@ -1175,6 +1277,25 @@ async fn handle_worker(
             .await?;
             return Ok(());
         }
+        if let Frame::CancelFile(file_id) = frame {
+            if let Some(file_arc) = session.files.get(&file_id).cloned() {
+                let mut st = file_arc.lock().await;
+                if !st.finalized && !st.cancelled {
+                    st.cancelled = true;
+                    st.file.take();
+                    let _ = fs::remove_file(&st.part_path).await;
+                    let _ = fs::remove_file(&st.state_path).await;
+                    drop(st);
+                    if let (Some(tx), Some(tracker)) = (&session.events, &session.progress) {
+                        let mut t = tracker.lock().await;
+                        if t.record_cancelled(file_id) {
+                            t.maybe_emit(tx, true);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         let Frame::Chunk(chunk) = frame else {
             bail!("expected Chunk on worker stream, got {frame:?}");
         };
@@ -1187,25 +1308,36 @@ async fn handle_worker(
             .cloned()
             .context("unknown file_id in chunk")?;
 
-        let raw = if chunk.compressed {
-            zstd::bulk::decompress(&chunk.data, chunk.raw_len as usize)
-                .context("zstd decompress failed")?
-        } else {
-            chunk.data
-        };
-        if raw.len() != chunk.raw_len as usize {
-            bail!("chunk length mismatch");
-        }
-        if *blake3::hash(&raw).as_bytes() != chunk.hash {
-            bail!(
-                "BLAKE3 mismatch on file {} chunk {}",
-                chunk.file_id,
-                chunk.chunk_idx
-            );
-        }
+        let expected_hash = chunk.hash;
+        let expected_raw_len = chunk.raw_len as usize;
+        let is_compressed = chunk.compressed;
+        let chunk_data = chunk.data;
+        let chunk_file_id = chunk.file_id;
+        let chunk_idx = chunk.chunk_idx;
+        let raw = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+            let raw = if is_compressed {
+                zstd::bulk::decompress(&chunk_data, expected_raw_len)
+                    .context("zstd decompress failed")?
+            } else {
+                chunk_data
+            };
+            if raw.len() != expected_raw_len {
+                bail!("chunk length mismatch");
+            }
+            if *blake3::hash(&raw).as_bytes() != expected_hash {
+                bail!(
+                    "BLAKE3 mismatch on file {} chunk {}",
+                    chunk_file_id,
+                    chunk_idx
+                );
+            }
+            Ok(raw)
+        })
+        .await
+        .context("chunk verify task failed")??;
 
         let mut st = file_arc.lock().await;
-        if st.finalized {
+        if st.finalized || st.cancelled {
             continue;
         }
         let expected = chunk_expected_len(st.size, session.chunk_size, chunk.chunk_idx)
@@ -1496,5 +1628,85 @@ mod tests {
         let ctrl = TransferControl::default();
         ctrl.cancel();
         assert!(ctrl.wait_gate().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn cancel_rel_prefix_skips_folder_and_keeps_other_files() {
+        let base = std::env::temp_dir().join(format!("rlsend-cancel-item-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let photos = src.join("photos");
+        let out = base.join("out");
+        std::fs::create_dir_all(&photos).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+
+        let keep_path = src.join("keep.bin");
+        let keep_data = vec![0x42u8; 1024 * 64 + 17];
+        std::fs::write(&keep_path, &keep_data).unwrap();
+        std::fs::write(photos.join("skip1.bin"), vec![0x11u8; 1024 * 128]).unwrap();
+        std::fs::write(photos.join("skip2.bin"), vec![0x22u8; 1024 * 128]).unwrap();
+
+        let srv_id = generate_identity("srv").unwrap();
+        let cli_id = generate_identity("cli").unwrap();
+        let srv_fp = srv_id.fingerprint;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let srv = tokio::spawn(serve_on_listener(
+            srv_id,
+            ReceiveOptions {
+                bind: addr.clone(),
+                device_name: "srv".into(),
+                out_dir: out.clone(),
+                live_out_dir: None,
+                conflict: ConflictPolicy::Overwrite,
+                accept_all: true,
+                trust_store: None,
+                approve: None,
+                events: None,
+            },
+            listener,
+        ));
+
+        let ctrl = TransferControl::default();
+        ctrl.cancel_rel_prefix("photos");
+
+        assert!(ctrl.is_file_cancelled(1, "photos/skip1.bin"));
+        assert!(!ctrl.is_file_cancelled(2, "photos2/keep.bin"));
+        assert!(!ctrl.is_file_cancelled(3, "keep.bin"));
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        send_files(
+            &cli_id,
+            SendOptions {
+                addr: addr.clone(),
+                device_name: "cli".into(),
+                paths: vec![keep_path, photos],
+                streams: 2,
+                compress: false,
+                chunk_size: 65536,
+                conflict: ConflictPolicy::Overwrite,
+                pinned_fp: Some(srv_fp),
+                max_bytes_per_sec: None,
+                control: Some(ctrl),
+                events: Some(tx),
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut completed_files = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let EngineEvent::Completed { files, .. } = ev {
+                completed_files = Some(files);
+            }
+        }
+        assert_eq!(completed_files, Some(1));
+        assert_eq!(std::fs::read(out.join("keep.bin")).unwrap(), keep_data);
+        assert!(!out.join("photos").join("skip1.bin").exists());
+        assert!(!out.join("photos").join("skip2.bin").exists());
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

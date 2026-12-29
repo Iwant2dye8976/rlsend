@@ -1,16 +1,19 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:android_file_picker/android_file_picker.dart';
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:path_provider/path_provider.dart';
-import 'package:qr_flutter/qr_flutter.dart';
 
 import 'src/rust/api.dart' as api;
+import 'src/rust/cancel_item.dart';
 import 'src/rust/frb_generated.dart';
+import 'src/ui/file_icons.dart';
+import 'src/ui/pair_device_card.dart';
 import 'src/ui/theme.dart';
 import 'src/ui/transfer_progress_panel.dart';
 
@@ -71,6 +74,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   final List<String> _selectedPaths = [];
   final Set<String> _selectedFolders = {};
+  final Map<String, bool> _isDirCache = {};
+  final Set<String> _cancelledItemKeys = {};
+  bool _hadActiveProgress = false;
+  bool _refreshInFlight = false;
+
+  final ScrollController _selectedScrollCtrl = ScrollController();
   final _targetCtrl = TextEditingController();
   final _textCtrl = TextEditingController();
   final _nameCtrl = TextEditingController();
@@ -155,15 +164,25 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Future<void> _refresh() async {
+    if (_refreshInFlight) return;
+    _refreshInFlight = true;
     try {
       final snap = await api.getSnapshot();
       if (!mounted) return;
       _applySnapshot(snap);
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      _refreshInFlight = false;
+    }
   }
 
   void _applySnapshot(api.EngineSnapshot snap) {
     setState(() {
+      final hasProgress = snap.progress != null;
+      if (_hadActiveProgress && !hasProgress) {
+        _cancelledItemKeys.clear();
+      }
+      _hadActiveProgress = hasProgress;
       _snap = snap;
       if (!_settingsLoaded && snap.ready) {
         _nameCtrl.text = snap.settings.deviceName;
@@ -181,6 +200,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _poll?.cancel();
+    _selectedScrollCtrl.dispose();
     _targetCtrl.dispose();
     _textCtrl.dispose();
     _nameCtrl.dispose();
@@ -196,8 +216,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   bool _isFolderPath(String path) {
     if (_selectedFolders.contains(path)) return true;
+    final cached = _isDirCache[path];
+    if (cached != null) return cached;
     try {
-      return FileSystemEntity.isDirectorySync(path);
+      final isDir = FileSystemEntity.isDirectorySync(path);
+      _isDirCache[path] = isDir;
+      return isDir;
     } catch (_) {
       return false;
     }
@@ -212,13 +236,63 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     return idx >= 0 ? trimmed.substring(idx + 1) : trimmed;
   }
 
+  String _itemKeyForPath(String path) {
+    final name = _basename(path);
+    return _isFolderPath(path) ? 'dir:$name' : 'file:$name';
+  }
+
+  void _cancelSingleItem(TransferGroupItem item) {
+    setState(() => _cancelledItemKeys.add(item.key));
+    final ok = cancelTransferItem(item.name);
+    if (!ok) {
+      _snack('Could not notify transfer engine to cancel ${item.name}');
+      return;
+    }
+    _snack('Cancelled ${item.name}');
+  }
+
   Future<void> _pickFiles() async {
-    final files = await FilePicker.pickFiles();
+    final files = await FilePicker.pickFiles(
+      androidOptions: Platform.isAndroid
+          ? const FilePickerAndroidOptions(
+              safOptions: AndroidSAFOptions(
+                copyToCache: false,
+                grant: AndroidSAFGrant.transient,
+                persistGrant: false,
+              ),
+            )
+          : const AndroidOptions(),
+    );
     if (files.isEmpty) return;
+
+    final resolved = <String>[];
+    for (final f in files) {
+      String? path = f.path;
+      if ((path == null || path.isEmpty) && Platform.isAndroid) {
+        try {
+          path = await _storageChannel.invokeMethod<String>(
+            'resolveContentUri',
+            {'uri': f.uri.toString()},
+          );
+          if (path == null || path.isEmpty) {
+            _snack('Importing ${f.name}...');
+            path = await _storageChannel.invokeMethod<String>(
+              'copyContentUriToCache',
+              {'uri': f.uri.toString(), 'name': f.name},
+            );
+          }
+        } catch (_) {}
+      }
+      if (path != null && path.isNotEmpty) {
+        resolved.add(path);
+      }
+    }
+    if (resolved.isEmpty || !mounted) return;
     setState(() {
-      for (final f in files) {
-        if (f.path != null && !_selectedPaths.contains(f.path)) {
-          _selectedPaths.add(f.path!);
+      for (final p in resolved) {
+        if (!_selectedPaths.contains(p)) {
+          _selectedPaths.add(p);
+          _isDirCache[p] = false;
         }
       }
     });
@@ -232,6 +306,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       if (!_selectedPaths.contains(dir)) {
         _selectedPaths.add(dir);
         _selectedFolders.add(dir);
+        _isDirCache[dir] = true;
       }
     });
   }
@@ -257,6 +332,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         return;
       }
     }
+    setState(() => _cancelledItemKeys.clear());
     try {
       await api.sendPaths(
         target: target.trim(),
@@ -327,9 +403,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     return Align(
       alignment: Alignment.topCenter,
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 840),
+        constraints: const BoxConstraints(maxWidth: 860),
         child: ListView(
-          padding: const EdgeInsets.fromLTRB(20, 20, 20, 28),
+          padding: const EdgeInsets.fromLTRB(20, 18, 20, 28),
           children: children,
         ),
       ),
@@ -339,11 +415,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     final brightness = Theme.of(context).brightness;
+    final accent = RlsendColors.accent(brightness);
+    final warning = RlsendColors.warningColor(brightness);
+    final success = RlsendColors.successColor(brightness);
     final wide = MediaQuery.sizeOf(context).width >= 720;
     final snap = _snap;
+    final progress = snap?.progress;
     final offerBadge = snap?.incomingOffers.length ?? 0;
-    final activeReceive = snap?.progress?.direction == 'receive';
-    final activeSend = snap?.progress?.direction == 'send';
+    final activeReceive = progress?.direction == 'receive';
+    final activeSend = progress?.direction == 'send';
 
     final body = _error != null
         ? Center(
@@ -351,7 +431,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               padding: const EdgeInsets.all(24),
               child: Card(
                 color: RlsendColors.softTint(
-                  RlsendColors.destructive,
+                  RlsendColors.dangerColor(brightness),
                   brightness,
                 ),
                 child: Padding(
@@ -373,23 +453,22 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       NavigationDestination(
         icon: Badge(
           isLabelVisible: activeSend,
-          backgroundColor: RlsendColors.primary,
-          child: const Icon(Icons.upload_file_rounded),
+          backgroundColor: accent,
+          child: const Icon(Icons.north_east_rounded),
         ),
         label: 'Send',
       ),
       NavigationDestination(
         icon: Badge(
           isLabelVisible: offerBadge > 0 || activeReceive,
-          backgroundColor:
-              offerBadge > 0 ? RlsendColors.amber : RlsendColors.primary,
+          backgroundColor: offerBadge > 0 ? warning : accent,
           label: offerBadge > 0 ? Text('$offerBadge') : null,
-          child: const Icon(Icons.download_rounded),
+          child: const Icon(Icons.south_west_rounded),
         ),
         label: 'Receive',
       ),
       const NavigationDestination(
-        icon: Icon(Icons.settings_rounded),
+        icon: Icon(Icons.tune_rounded),
         label: 'Settings',
       ),
     ];
@@ -403,19 +482,19 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               width: 30,
               height: 30,
               decoration: BoxDecoration(
-                color: RlsendColors.primary,
+                color: accent,
                 borderRadius: BorderRadius.circular(8),
               ),
-              child: const Icon(
+              child: Icon(
                 Icons.swap_horiz_rounded,
-                color: Colors.white,
+                color: RlsendColors.onAccent(brightness),
                 size: 18,
               ),
             ),
             const SizedBox(width: 10),
             const Text(
               'rlsend',
-              style: TextStyle(fontWeight: FontWeight.w700, letterSpacing: -0.3),
+              style: TextStyle(fontWeight: FontWeight.w700, letterSpacing: -0.35),
             ),
           ],
         ),
@@ -440,8 +519,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                       Container(
                         width: 7,
                         height: 7,
-                        decoration: const BoxDecoration(
-                          color: RlsendColors.success,
+                        decoration: BoxDecoration(
+                          color: success,
                           shape: BoxShape.circle,
                         ),
                       ),
@@ -471,24 +550,22 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 NavigationRailDestination(
                   icon: Badge(
                     isLabelVisible: activeSend,
-                    backgroundColor: RlsendColors.primary,
-                    child: const Icon(Icons.upload_file_rounded),
+                    backgroundColor: accent,
+                    child: const Icon(Icons.north_east_rounded),
                   ),
                   label: const Text('Send'),
                 ),
                 NavigationRailDestination(
                   icon: Badge(
                     isLabelVisible: offerBadge > 0 || activeReceive,
-                    backgroundColor: offerBadge > 0
-                        ? RlsendColors.amber
-                        : RlsendColors.primary,
+                    backgroundColor: offerBadge > 0 ? warning : accent,
                     label: offerBadge > 0 ? Text('$offerBadge') : null,
-                    child: const Icon(Icons.download_rounded),
+                    child: const Icon(Icons.south_west_rounded),
                   ),
                   label: const Text('Receive'),
                 ),
                 const NavigationRailDestination(
-                  icon: Icon(Icons.settings_rounded),
+                  icon: Icon(Icons.tune_rounded),
                   label: Text('Settings'),
                 ),
               ],
@@ -499,7 +576,23 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               color: RlsendColors.border(brightness),
             ),
           ],
-          Expanded(child: body),
+          Expanded(
+            child: Column(
+              children: [
+                // Sticky overall transfer progress bar pinned across all tabs
+                if (progress != null)
+                  StickyProgressBar(
+                    progress: progress,
+                    onTap: () => setState(
+                      () => _tab = progress.direction == 'receive' ? 1 : 0,
+                    ),
+                    onTogglePause: () => api.setPaused(paused: !progress.paused),
+                    onCancel: () => api.cancelTransfer(),
+                  ),
+                Expanded(child: body),
+              ],
+            ),
+          ),
         ],
       ),
       bottomNavigationBar: wide
@@ -519,87 +612,20 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
   }
 
-  Widget _buildActiveBanner({
-    required api.ProgressView progress,
-    required VoidCallback onOpen,
-  }) {
-    final brightness = Theme.of(context).brightness;
-    final isSend = progress.direction == 'send';
-    final total = progress.totalBytes.toDouble();
-    final done = progress.doneBytes.toDouble();
-    final pct = total > 0 ? ((done / total).clamp(0.0, 1.0) * 100).round() : 0;
-    final eta = formatEta(
-      progress.etaSecs?.toInt(),
-      paused: progress.paused,
-      completed: progress.totalFiles > 0 &&
-          progress.doneFiles >= progress.totalFiles,
-    );
-
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 14),
-      child: InkWell(
-        onTap: onOpen,
-        borderRadius: BorderRadius.circular(12),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-          decoration: BoxDecoration(
-            color: RlsendColors.softTint(RlsendColors.primary, brightness),
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(
-              color: RlsendColors.primary.withValues(alpha: 0.3),
-            ),
-          ),
-          child: Row(
-            children: [
-              Icon(
-                isSend ? Icons.north_east_rounded : Icons.south_west_rounded,
-                size: 18,
-                color: RlsendColors.primary,
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  '${isSend ? 'Sending' : 'Receiving'} · $pct% · $eta',
-                  style: const TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: RlsendColors.primary,
-                  ),
-                ),
-              ),
-              Text(
-                'View',
-                style: TextStyle(
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w600,
-                  color: RlsendColors.fg(brightness),
-                ),
-              ),
-              const SizedBox(width: 4),
-              Icon(
-                Icons.chevron_right_rounded,
-                size: 18,
-                color: RlsendColors.fg(brightness),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
   Widget _buildStatusBanner(String text, {bool isError = false}) {
     final brightness = Theme.of(context).brightness;
-    final color = isError ? RlsendColors.destructive : RlsendColors.primary;
+    final color = isError
+        ? RlsendColors.dangerColor(brightness)
+        : RlsendColors.accent(brightness);
     return Padding(
-      padding: const EdgeInsets.only(bottom: 14),
+      padding: const EdgeInsets.only(bottom: 12),
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
         decoration: BoxDecoration(
           color: isError
               ? RlsendColors.softTint(color, brightness)
               : RlsendColors.muted(brightness),
-          borderRadius: BorderRadius.circular(12),
+          borderRadius: BorderRadius.circular(10),
           border: Border.all(
             color: isError
                 ? color.withValues(alpha: 0.35)
@@ -610,7 +636,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           children: [
             Icon(
               isError ? Icons.error_outline_rounded : Icons.info_outline_rounded,
-              size: 18,
+              size: 17,
               color: isError ? color : RlsendColors.mutedFg(brightness),
             ),
             const SizedBox(width: 10),
@@ -618,9 +644,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               child: Text(
                 text,
                 style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      color: isError
-                          ? RlsendColors.destructive
-                          : RlsendColors.mutedFg(brightness),
+                      color: isError ? color : RlsendColors.mutedFg(brightness),
                     ),
               ),
             ),
@@ -646,30 +670,33 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   Widget _buildSendTab(api.EngineSnapshot snap) {
     final brightness = Theme.of(context).brightness;
+    final accent = RlsendColors.accent(brightness);
+    final danger = RlsendColors.dangerColor(brightness);
     final progress = snap.progress;
-    final showSendProgress = progress != null && progress.direction == 'send';
-    final showReceiveBanner =
-        progress != null && progress.direction == 'receive';
+    final activeSendProgress =
+        (progress != null && progress.direction == 'send') ? progress : null;
+    final groupsByKey = <String, TransferGroupItem>{
+      if (activeSendProgress != null)
+        for (final g in groupTransferFiles(activeSendProgress.files)) g.key: g,
+    };
+
+    // Include any active transfer groups that aren't currently in _selectedPaths
+    // (e.g. if the user cleared/modified selection mid-transfer).
+    final selectedKeys = _selectedPaths.map(_itemKeyForPath).toSet();
+    final orphanGroups = activeSendProgress != null
+        ? groupsByKey.values
+            .where((g) => !selectedKeys.contains(g.key))
+            .toList()
+        : const <TransferGroupItem>[];
+    final totalRows = _selectedPaths.length + orphanGroups.length;
 
     return _wrapContent([
-      if (showSendProgress) ...[
-        TransferProgressPanel(
-          progress: progress,
-          onTogglePause: () => api.setPaused(paused: !progress.paused),
-          onCancel: () => api.cancelTransfer(),
-        ),
-        const SizedBox(height: 16),
-      ],
-      if (showReceiveBanner)
-        _buildActiveBanner(
-          progress: progress,
-          onOpen: () => setState(() => _tab = 1),
-        ),
       if (snap.lastError != null)
         _buildStatusBanner(snap.lastError!, isError: true),
-      if (snap.lastStatus != null) _buildStatusBanner(snap.lastStatus!),
+      if (snap.lastStatus != null && activeSendProgress == null)
+        _buildStatusBanner(snap.lastStatus!),
 
-      // Drop Zone Card
+      // Unified Drop Zone + Selected Items + Inline Transfer Progress
       DropTarget(
         onDragEntered: (_) => setState(() => _dragging = true),
         onDragExited: (_) => setState(() => _dragging = false),
@@ -685,101 +712,175 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         },
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 160),
-          padding: const EdgeInsets.all(24),
+          padding: const EdgeInsets.all(20),
           decoration: BoxDecoration(
             color: _dragging
-                ? RlsendColors.softTint(RlsendColors.primary, brightness)
+                ? RlsendColors.softTint(accent, brightness)
                 : RlsendColors.surface(brightness),
-            borderRadius: BorderRadius.circular(16),
+            borderRadius: BorderRadius.circular(14),
             border: Border.all(
-              color: _dragging
-                  ? RlsendColors.primary
-                  : RlsendColors.border(brightness),
-              width: _dragging ? 2 : 1.25,
+              color: _dragging ? accent : RlsendColors.border(brightness),
+              width: _dragging ? 1.8 : 1.15,
             ),
           ),
           child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Container(
-                width: 52,
-                height: 52,
-                decoration: BoxDecoration(
-                  color: RlsendColors.softTint(
-                    RlsendColors.primary,
-                    brightness,
-                  ),
-                  borderRadius: BorderRadius.circular(14),
-                ),
-                child: const Icon(
-                  Icons.drive_folder_upload_rounded,
-                  size: 28,
-                  color: RlsendColors.primary,
-                ),
-              ),
-              const SizedBox(height: 12),
-              Text(
-                _dragging
-                    ? 'Release to add items'
-                    : 'Drop files, folders, or archives here',
-                style: Theme.of(context).textTheme.titleMedium,
-                textAlign: TextAlign.center,
-              ),
-              const SizedBox(height: 4),
-              Text(
-                'Each file and folder tracks its own progress with ETA',
-                style: Theme.of(context).textTheme.bodySmall,
-                textAlign: TextAlign.center,
-              ),
-              const SizedBox(height: 16),
-              Wrap(
-                spacing: 10,
-                runSpacing: 10,
-                alignment: WrapAlignment.center,
+              // Compact drop header
+              Column(
                 children: [
-                  FilledButton.icon(
-                    onPressed: _pickFiles,
-                    icon: const Icon(Icons.insert_drive_file_rounded, size: 18),
-                    label: const Text('Pick files'),
-                  ),
-                  OutlinedButton.icon(
-                    onPressed: _pickFolder,
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: RlsendColors.primary,
-                      side: BorderSide(
-                        color: RlsendColors.primary.withValues(alpha: 0.45),
-                      ),
+                  Container(
+                    width: 48,
+                    height: 48,
+                    decoration: BoxDecoration(
+                      color: RlsendColors.softTint(accent, brightness),
+                      borderRadius: BorderRadius.circular(12),
                     ),
-                    icon: const Icon(Icons.folder_rounded, size: 18),
-                    label: const Text('Pick folder'),
-                  ),
-                  if (_selectedPaths.isNotEmpty)
-                    TextButton.icon(
-                      onPressed: () => setState(() {
-                        _selectedPaths.clear();
-                        _selectedFolders.clear();
-                      }),
-                      style: TextButton.styleFrom(
-                        foregroundColor: RlsendColors.destructive,
-                      ),
-                      icon: const Icon(Icons.delete_sweep_rounded, size: 18),
-                      label: const Text('Clear all'),
+                    child: Icon(
+                      _dragging
+                          ? Icons.download_done_rounded
+                          : Icons.file_upload_outlined,
+                      size: 25,
+                      color: accent,
                     ),
+                  ),
+                  const SizedBox(height: 10),
+                  Text(
+                    _dragging
+                        ? 'Release to add items'
+                        : 'Drop files or folders to send',
+                    style: Theme.of(context).textTheme.titleMedium,
+                    textAlign: TextAlign.center,
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    activeSendProgress != null
+                        ? 'Transfer progress and cancel controls appear inline below'
+                        : 'Pick items below or drag them straight onto this box',
+                    style: Theme.of(context).textTheme.bodySmall,
+                    textAlign: TextAlign.center,
+                  ),
+                  const SizedBox(height: 14),
+                  Wrap(
+                    spacing: 10,
+                    runSpacing: 8,
+                    alignment: WrapAlignment.center,
+                    children: [
+                      FilledButton.icon(
+                        onPressed: _pickFiles,
+                        icon: const Icon(Icons.note_add_outlined, size: 18),
+                        label: const Text('Pick files'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: _pickFolder,
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: accent,
+                          side: BorderSide(
+                            color: accent.withValues(alpha: 0.45),
+                          ),
+                        ),
+                        icon: const Icon(
+                          Icons.create_new_folder_outlined,
+                          size: 18,
+                        ),
+                        label: const Text('Pick folder'),
+                      ),
+                      if (_selectedPaths.isNotEmpty)
+                        TextButton.icon(
+                          onPressed: () => setState(() {
+                            _selectedPaths.clear();
+                            _selectedFolders.clear();
+                            _isDirCache.clear();
+                          }),
+                          style: TextButton.styleFrom(
+                            foregroundColor: danger,
+                          ),
+                          icon: const Icon(Icons.delete_outline_rounded, size: 18),
+                          label: const Text('Clear all'),
+                        ),
+                    ],
+                  ),
                 ],
               ),
-              if (_selectedPaths.isNotEmpty) ...[
-                const SizedBox(height: 18),
+
+              if (totalRows > 0) ...[
+                const SizedBox(height: 16),
                 const Divider(),
-                const SizedBox(height: 12),
-                for (int i = 0; i < _selectedPaths.length; i++) ...[
-                  if (i > 0) const SizedBox(height: 6),
-                  _buildSelectedPathRow(_selectedPaths[i], brightness),
-                ],
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Text(
+                      activeSendProgress != null
+                          ? 'Transferring ($totalRows)'
+                          : 'Selected ($totalRows)',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            fontWeight: FontWeight.w600,
+                            color: RlsendColors.fg(brightness),
+                          ),
+                    ),
+                    const Spacer(),
+                    if (totalRows > 4)
+                      Text(
+                        'Scroll for more',
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                              fontSize: 11,
+                            ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                // Scrollable selected files / folders list with inline progress
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 340),
+                  child: Scrollbar(
+                    controller: _selectedScrollCtrl,
+                    child: ListView.separated(
+                      controller: _selectedScrollCtrl,
+                      shrinkWrap: true,
+                      padding: const EdgeInsets.only(right: 6),
+                      itemCount: totalRows,
+                      separatorBuilder: (_, _) => const SizedBox(height: 7),
+                      itemBuilder: (ctx, index) {
+                        if (index < _selectedPaths.length) {
+                          final path = _selectedPaths[index];
+                          final key = _itemKeyForPath(path);
+                          final group = groupsByKey[key];
+                          if (activeSendProgress != null && group != null) {
+                            return TransferGroupRow(
+                              item: group,
+                              bytesPerSec:
+                                  activeSendProgress.bytesPerSec.toDouble(),
+                              paused: activeSendProgress.paused,
+                              cancelled: _cancelledItemKeys.contains(group.key),
+                              onCancel: () => _cancelSingleItem(group),
+                            );
+                          }
+                          return _buildSelectedPathRow(
+                            path,
+                            brightness,
+                            queuedHint: activeSendProgress != null,
+                          );
+                        }
+                        final orphan =
+                            orphanGroups[index - _selectedPaths.length];
+                        return TransferGroupRow(
+                          item: orphan,
+                          bytesPerSec:
+                              activeSendProgress!.bytesPerSec.toDouble(),
+                          paused: activeSendProgress.paused,
+                          cancelled: _cancelledItemKeys.contains(orphan.key),
+                          onCancel: () => _cancelSingleItem(orphan),
+                        );
+                      },
+                    ),
+                  ),
+                ),
               ],
             ],
           ),
         ),
       ),
-      const SizedBox(height: 24),
+      const SizedBox(height: 22),
 
       // Nearby devices
       _buildSectionHeader(
@@ -791,31 +892,50 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           decoration: BoxDecoration(
             color: RlsendColors.muted(brightness),
             borderRadius: BorderRadius.circular(999),
+            border: Border.all(color: RlsendColors.border(brightness)),
           ),
-          child: Text(
-            snap.peers.isEmpty ? 'Scanning...' : 'LAN Ready',
-            style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w600,
-                ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                snap.peers.isEmpty
+                    ? Icons.radar_rounded
+                    : Icons.wifi_tethering_rounded,
+                size: 13,
+                color: snap.peers.isEmpty
+                    ? RlsendColors.mutedFg(brightness)
+                    : accent,
+              ),
+              const SizedBox(width: 5),
+              Text(
+                snap.peers.isEmpty ? 'Scanning' : 'LAN ready',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+              ),
+            ],
           ),
         ),
       ),
       if (snap.peers.isEmpty)
         Card(
           child: Padding(
-            padding: const EdgeInsets.all(20),
+            padding: const EdgeInsets.all(18),
             child: Row(
               children: [
-                const SizedBox(
-                  width: 20,
-                  height: 20,
-                  child: CircularProgressIndicator(strokeWidth: 2.2),
+                SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: accent,
+                  ),
                 ),
                 const SizedBox(width: 14),
                 Expanded(
                   child: Text(
-                    'Searching LAN via mDNS & UDP broadcast. Use manual address or pairing URI below if needed.',
+                    'Searching LAN via mDNS and UDP broadcast. Enter a peer address or pairing URI below to connect manually.',
                     style: Theme.of(context).textTheme.bodySmall,
                   ),
                 ),
@@ -828,7 +948,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           if (i > 0) const SizedBox(height: 8),
           _buildPeerCard(snap.peers[i], brightness),
         ],
-      const SizedBox(height: 24),
+      const SizedBox(height: 22),
 
       // Manual target
       _buildSectionHeader('Manual address or pairing URI'),
@@ -842,7 +962,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   controller: _targetCtrl,
                   decoration: const InputDecoration(
                     hintText: '192.168.1.10:41234 or rlsend://pair?...',
-                    prefixIcon: Icon(Icons.link_rounded, size: 20),
+                    prefixIcon: Icon(Icons.link_rounded, size: 19),
                   ),
                 ),
               ),
@@ -850,16 +970,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               IconButton.outlined(
                 tooltip: 'Send text',
                 style: IconButton.styleFrom(
-                  minimumSize: const Size(44, 44),
+                  minimumSize: const Size(42, 42),
                   side: BorderSide(color: RlsendColors.border(brightness)),
                 ),
-                icon: const Icon(Icons.text_snippet_rounded, size: 20),
+                icon: const Icon(Icons.chat_bubble_outline_rounded, size: 18),
                 onPressed: () => _sendTextDialog(_targetCtrl.text.trim()),
               ),
               const SizedBox(width: 8),
               FilledButton.icon(
                 onPressed: () => _sendTo(_targetCtrl.text.trim()),
-                icon: const Icon(Icons.send_rounded, size: 18),
+                icon: const Icon(Icons.north_east_rounded, size: 17),
                 label: const Text('Send'),
               ),
             ],
@@ -869,9 +989,18 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     ]);
   }
 
-  Widget _buildSelectedPathRow(String path, Brightness brightness) {
+  Widget _buildSelectedPathRow(
+    String path,
+    Brightness brightness, {
+    bool queuedHint = false,
+  }) {
     final isFolder = _isFolderPath(path);
-    final accent = isFolder ? RlsendColors.primary : RlsendColors.amber;
+    final name = _basename(path);
+    final visual = visualForItem(
+      name,
+      isFolder: isFolder,
+      brightness: brightness,
+    );
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       decoration: BoxDecoration(
@@ -882,16 +1011,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       child: Row(
         children: [
           Container(
-            width: 30,
-            height: 30,
+            width: 32,
+            height: 32,
             decoration: BoxDecoration(
-              color: RlsendColors.softTint(accent, brightness),
+              color: RlsendColors.softTint(visual.color, brightness),
               borderRadius: BorderRadius.circular(8),
             ),
             child: Icon(
-              isFolder ? Icons.folder_rounded : Icons.insert_drive_file_rounded,
-              color: accent,
-              size: 16,
+              visual.icon,
+              color: visual.color,
+              size: 17,
             ),
           ),
           const SizedBox(width: 10),
@@ -900,14 +1029,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  _basename(path),
+                  name,
                   style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                         fontWeight: FontWeight.w600,
                       ),
                   overflow: TextOverflow.ellipsis,
                 ),
                 Text(
-                  path,
+                  queuedHint ? 'Added · send again to transfer · $path' : path,
                   style: Theme.of(context).textTheme.bodySmall?.copyWith(
                         fontSize: 11.5,
                       ),
@@ -916,12 +1045,35 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               ],
             ),
           ),
+          const SizedBox(width: 6),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+            decoration: BoxDecoration(
+              color: RlsendColors.softTint(visual.color, brightness),
+              borderRadius: BorderRadius.circular(6),
+            ),
+            child: Text(
+              visual.kindLabel,
+              style: TextStyle(
+                fontSize: 10.5,
+                fontWeight: FontWeight.w600,
+                color: visual.color,
+              ),
+            ),
+          ),
+          const SizedBox(width: 2),
           IconButton(
-            tooltip: 'Remove item',
-            icon: const Icon(Icons.close_rounded, size: 18),
+            tooltip: isFolder ? 'Remove folder' : 'Remove file',
+            style: IconButton.styleFrom(
+              minimumSize: const Size(32, 32),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            icon: const Icon(Icons.close_rounded, size: 17),
+            color: RlsendColors.mutedFg(brightness),
             onPressed: () => setState(() {
               _selectedPaths.remove(path);
               _selectedFolders.remove(path);
+              _isDirCache.remove(path);
             }),
           ),
         ],
@@ -930,23 +1082,25 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Widget _buildPeerCard(api.PeerView p, Brightness brightness) {
-    final accent = p.trusted ? RlsendColors.success : RlsendColors.primary;
+    final accent = p.trusted
+        ? RlsendColors.successColor(brightness)
+        : RlsendColors.accent(brightness);
     return Card(
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
         child: Row(
           children: [
             Container(
-              width: 40,
-              height: 40,
+              width: 38,
+              height: 38,
               decoration: BoxDecoration(
                 color: RlsendColors.softTint(accent, brightness),
                 borderRadius: BorderRadius.circular(10),
               ),
               child: Icon(
-                p.trusted ? Icons.verified_user_rounded : Icons.devices_rounded,
+                p.trusted ? Icons.verified_user_outlined : Icons.devices_rounded,
                 color: accent,
-                size: 20,
+                size: 19,
               ),
             ),
             const SizedBox(width: 12),
@@ -972,17 +1126,17 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                           ),
                           decoration: BoxDecoration(
                             color: RlsendColors.softTint(
-                              RlsendColors.success,
+                              RlsendColors.successColor(brightness),
                               brightness,
                             ),
                             borderRadius: BorderRadius.circular(999),
                           ),
-                          child: const Text(
+                          child: Text(
                             'Trusted',
                             style: TextStyle(
                               fontSize: 10.5,
                               fontWeight: FontWeight.w700,
-                              color: RlsendColors.success,
+                              color: RlsendColors.successColor(brightness),
                             ),
                           ),
                         ),
@@ -1002,10 +1156,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             IconButton.outlined(
               tooltip: 'Send text',
               style: IconButton.styleFrom(
-                minimumSize: const Size(42, 42),
+                minimumSize: const Size(40, 40),
                 side: BorderSide(color: RlsendColors.border(brightness)),
               ),
-              icon: const Icon(Icons.text_snippet_rounded, size: 18),
+              icon: const Icon(Icons.chat_bubble_outline_rounded, size: 17),
               onPressed: () => _sendTextDialog(
                 '${p.ip}:${p.port}',
                 pinFp: p.fingerprint,
@@ -1017,7 +1171,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 '${p.ip}:${p.port}',
                 pinFp: p.fingerprint,
               ),
-              icon: const Icon(Icons.send_rounded, size: 16),
+              icon: const Icon(Icons.north_east_rounded, size: 16),
               label: const Text('Send'),
             ),
           ],
@@ -1028,10 +1182,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   Widget _buildReceiveTab(api.EngineSnapshot snap) {
     final brightness = Theme.of(context).brightness;
+    final warning = RlsendColors.warningColor(brightness);
+    final success = RlsendColors.successColor(brightness);
+    final danger = RlsendColors.dangerColor(brightness);
     final progress = snap.progress;
     final showReceiveProgress =
         progress != null && progress.direction == 'receive';
-    final showSendBanner = progress != null && progress.direction == 'send';
 
     return _wrapContent([
       if (Platform.isAndroid && !_hasAllFilesAccess) ...[
@@ -1039,7 +1195,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(14),
             side: BorderSide(
-              color: RlsendColors.amber.withValues(alpha: 0.45),
+              color: warning.withValues(alpha: 0.45),
             ),
           ),
           child: Padding(
@@ -1060,7 +1216,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 FilledButton.icon(
                   onPressed: () =>
                       _storageChannel.invokeMethod('requestAllFilesAccess'),
-                  icon: const Icon(Icons.folder_shared_rounded, size: 18),
+                  icon: const Icon(Icons.folder_shared_outlined, size: 18),
                   label: const Text('Save to public Downloads'),
                 ),
               ],
@@ -1070,70 +1226,20 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         const SizedBox(height: 14),
       ],
 
-      // Receiver progress panel (overall + per-file/folder + ETA)
+      // Receive items list (overall bar is already sticky at the top)
       if (showReceiveProgress) ...[
         TransferProgressPanel(
           progress: progress,
+          showHeader: false,
           onTogglePause: () => api.setPaused(paused: !progress.paused),
           onCancel: () => api.cancelTransfer(),
         ),
         const SizedBox(height: 16),
       ],
-      if (showSendBanner)
-        _buildActiveBanner(
-          progress: progress,
-          onOpen: () => setState(() => _tab = 0),
-        ),
 
       if (snap.lastError != null)
         _buildStatusBanner(snap.lastError!, isError: true),
       if (snap.lastStatus != null) _buildStatusBanner(snap.lastStatus!),
-
-      // Save location
-      Card(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-          child: Row(
-            children: [
-              Container(
-                width: 38,
-                height: 38,
-                decoration: BoxDecoration(
-                  color: RlsendColors.softTint(
-                    RlsendColors.primary,
-                    brightness,
-                  ),
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                child: const Icon(
-                  Icons.folder_rounded,
-                  color: RlsendColors.primary,
-                  size: 20,
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Save location',
-                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                            fontWeight: FontWeight.w600,
-                          ),
-                    ),
-                    SelectableText(
-                      snap.settings.outDir,
-                      style: Theme.of(context).textTheme.bodyMedium,
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-      const SizedBox(height: 16),
 
       // Incoming requests
       if (snap.incomingOffers.isNotEmpty) ...[
@@ -1145,81 +1251,30 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         const SizedBox(height: 20),
       ],
 
-      // Pair card
-      Card(
-        child: Padding(
-          padding: const EdgeInsets.all(20),
-          child: Column(
-            children: [
-              Text(
-                'Pair this device',
-                style: Theme.of(context).textTheme.titleMedium,
-              ),
-              const SizedBox(height: 4),
-              Text(
-                'Scan or copy the pairing URI to connect directly',
-                style: Theme.of(context).textTheme.bodySmall,
-              ),
-              const SizedBox(height: 16),
-              Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(color: RlsendColors.lightBorder),
-                ),
-                child: QrImageView(
-                  data: snap.pairingUri,
-                  size: 176,
-                ),
-              ),
-              const SizedBox(height: 14),
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 10,
-                ),
-                decoration: BoxDecoration(
-                  color: RlsendColors.muted(brightness),
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: RlsendColors.border(brightness)),
-                ),
-                child: SelectableText(
-                  snap.pairingUri,
-                  textAlign: TextAlign.center,
-                  style: Theme.of(context).textTheme.bodySmall,
-                ),
-              ),
-              const SizedBox(height: 12),
-              OutlinedButton.icon(
-                onPressed: () {
-                  Clipboard.setData(ClipboardData(text: snap.pairingUri));
-                  _snack('Pairing URI copied');
-                },
-                icon: const Icon(Icons.copy_rounded, size: 18),
-                label: const Text('Copy pairing URI'),
-              ),
-              const SizedBox(height: 12),
-              Wrap(
-                spacing: 8,
-                runSpacing: 6,
-                alignment: WrapAlignment.center,
-                children: [
-                  _InfoChip(
-                    label:
-                        'LAN: ${snap.lanIps.isEmpty ? 'none' : snap.lanIps.join(', ')}',
-                  ),
-                  _InfoChip(
-                    label: 'SHA-256: ${snap.fingerprint.substring(0, 16)}…',
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
+      // Redesigned Pair this device card
+      PairDeviceCard(
+        pairingUri: snap.pairingUri,
+        lanIps: snap.lanIps,
+        port: snap.port,
+        fingerprint: snap.fingerprint,
+        onCopyUri: () {
+          Clipboard.setData(ClipboardData(text: snap.pairingUri));
+          _snack('Pairing URI copied');
+        },
+        onCopyAddress: (addr) {
+          Clipboard.setData(ClipboardData(text: addr));
+          _snack('Copied $addr');
+        },
+        onCopyFingerprint: () {
+          Clipboard.setData(ClipboardData(text: snap.fingerprint));
+          _snack('Fingerprint copied');
+        },
       ),
-      const SizedBox(height: 24),
+      const SizedBox(height: 22),
+
+      // Identity & Storage (moved here from Settings; replaces duplicate Save location card)
+      _buildIdentityStorageSection(brightness),
+      const SizedBox(height: 22),
 
       // Received texts
       _buildSectionHeader('Received text snippets'),
@@ -1246,7 +1301,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               subtitle: Text('From ${snap.texts[i].peerName}'),
               trailing: IconButton.outlined(
                 tooltip: 'Copy text',
-                icon: const Icon(Icons.copy_rounded, size: 18),
+                icon: const Icon(Icons.copy_rounded, size: 17),
                 onPressed: () {
                   Clipboard.setData(ClipboardData(text: snap.texts[i].text));
                   _snack('Copied to clipboard');
@@ -1255,7 +1310,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             ),
           ),
         ],
-      const SizedBox(height: 24),
+      const SizedBox(height: 22),
 
       // Trusted devices
       _buildSectionHeader('Trusted devices'),
@@ -1282,15 +1337,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 width: 36,
                 height: 36,
                 decoration: BoxDecoration(
-                  color: RlsendColors.softTint(
-                    RlsendColors.success,
-                    brightness,
-                  ),
+                  color: RlsendColors.softTint(success, brightness),
                   borderRadius: BorderRadius.circular(10),
                 ),
-                child: const Icon(
-                  Icons.verified_user_rounded,
-                  color: RlsendColors.success,
+                child: Icon(
+                  Icons.verified_user_outlined,
+                  color: success,
                   size: 18,
                 ),
               ),
@@ -1300,7 +1352,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               ),
               trailing: IconButton(
                 tooltip: 'Remove trust',
-                color: RlsendColors.destructive,
+                color: danger,
                 icon: const Icon(Icons.delete_outline_rounded),
                 onPressed: () =>
                     api.untrustPeer(fpHex: snap.trustedPeers[i].fingerprint),
@@ -1312,12 +1364,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Widget _buildOfferCard(api.IncomingOfferView o, Brightness brightness) {
+    final accent = RlsendColors.accent(brightness);
+    final warning = RlsendColors.warningColor(brightness);
+    final danger = RlsendColors.dangerColor(brightness);
     return Card(
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(14),
         side: BorderSide(
-          color: RlsendColors.primary.withValues(alpha: 0.45),
-          width: 1.4,
+          color: accent.withValues(alpha: 0.45),
+          width: 1.25,
         ),
       ),
       child: Padding(
@@ -1328,21 +1383,18 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             Row(
               children: [
                 Container(
-                  width: 38,
-                  height: 38,
+                  width: 36,
+                  height: 36,
                   decoration: BoxDecoration(
-                    color: RlsendColors.softTint(
-                      RlsendColors.amber,
-                      brightness,
-                    ),
+                    color: RlsendColors.softTint(warning, brightness),
                     borderRadius: BorderRadius.circular(10),
                   ),
                   child: Icon(
                     o.text != null
-                        ? Icons.text_snippet_rounded
-                        : Icons.move_to_inbox_rounded,
-                    color: RlsendColors.amber,
-                    size: 20,
+                        ? Icons.chat_bubble_outline_rounded
+                        : Icons.move_to_inbox_outlined,
+                    color: warning,
+                    size: 19,
                   ),
                 ),
                 const SizedBox(width: 12),
@@ -1378,7 +1430,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     accept: true,
                     trust: false,
                   ),
-                  icon: const Icon(Icons.check_rounded, size: 18),
+                  icon: const Icon(Icons.check_rounded, size: 17),
                   label: const Text('Accept'),
                 ),
                 FilledButton.tonalIcon(
@@ -1387,7 +1439,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     accept: true,
                     trust: true,
                   ),
-                  icon: const Icon(Icons.verified_user_rounded, size: 18),
+                  icon: const Icon(Icons.verified_user_outlined, size: 17),
                   label: const Text('Accept & Trust'),
                 ),
                 OutlinedButton.icon(
@@ -1397,12 +1449,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     trust: false,
                   ),
                   style: OutlinedButton.styleFrom(
-                    foregroundColor: RlsendColors.destructive,
+                    foregroundColor: danger,
                     side: BorderSide(
-                      color: RlsendColors.destructive.withValues(alpha: 0.45),
+                      color: danger.withValues(alpha: 0.45),
                     ),
                   ),
-                  icon: const Icon(Icons.close_rounded, size: 18),
+                  icon: const Icon(Icons.close_rounded, size: 17),
                   label: const Text('Reject'),
                 ),
               ],
@@ -1413,77 +1465,93 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
   }
 
-  Widget _buildSettingsTab(api.EngineSnapshot snap) {
-    final brightness = Theme.of(context).brightness;
-    return _wrapContent([
-      _buildSectionHeader('Identity & Storage'),
-      Card(
-        child: Padding(
-          padding: const EdgeInsets.all(18),
-          child: Column(
-            children: [
-              TextField(
-                controller: _nameCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'Device name',
-                  prefixIcon: Icon(Icons.badge_outlined, size: 20),
+  Widget _buildIdentityStorageSection(Brightness brightness) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildSectionHeader('Identity & Storage'),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(18),
+            child: Column(
+              children: [
+                TextField(
+                  controller: _nameCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Device name',
+                    prefixIcon: Icon(Icons.badge_outlined, size: 19),
+                  ),
                 ),
-              ),
-              const SizedBox(height: 14),
-              Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: _outDirCtrl,
-                      decoration: const InputDecoration(
-                        labelText: 'Receive folder',
-                        prefixIcon: Icon(Icons.folder_outlined, size: 20),
+                const SizedBox(height: 14),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _outDirCtrl,
+                        decoration: const InputDecoration(
+                          labelText: 'Receive folder',
+                          prefixIcon: Icon(Icons.folder_outlined, size: 19),
+                        ),
                       ),
                     ),
-                  ),
-                  const SizedBox(width: 10),
-                  IconButton.outlined(
-                    tooltip: 'Choose folder',
-                    style: IconButton.styleFrom(
-                      minimumSize: const Size(48, 48),
-                      side: BorderSide(color: RlsendColors.border(brightness)),
+                    const SizedBox(width: 10),
+                    IconButton.outlined(
+                      tooltip: 'Choose folder',
+                      style: IconButton.styleFrom(
+                        minimumSize: const Size(46, 46),
+                        side: BorderSide(color: RlsendColors.border(brightness)),
+                      ),
+                      icon: const Icon(Icons.folder_open_rounded),
+                      onPressed: () async {
+                        final uri = await FilePicker.pickDirectory();
+                        if (uri != null) {
+                          _outDirCtrl.text = uri.isScheme('file')
+                              ? uri.toFilePath()
+                              : uri.toString();
+                        }
+                      },
                     ),
-                    icon: const Icon(Icons.folder_open_rounded),
-                    onPressed: () async {
-                      final uri = await FilePicker.pickDirectory();
-                      if (uri != null) {
-                        _outDirCtrl.text = uri.isScheme('file')
-                            ? uri.toFilePath()
-                            : uri.toString();
-                      }
-                    },
-                  ),
-                ],
-              ),
-              const SizedBox(height: 14),
-              DropdownButtonFormField<String>(
-                initialValue: _conflict,
-                decoration: const InputDecoration(
-                  labelText: 'Conflict policy',
-                  prefixIcon: Icon(Icons.rule_folder_outlined, size: 20),
+                  ],
                 ),
-                items: const [
-                  DropdownMenuItem(value: 'rename', child: Text('Rename')),
-                  DropdownMenuItem(
-                    value: 'overwrite',
-                    child: Text('Overwrite'),
+                const SizedBox(height: 14),
+                DropdownButtonFormField<String>(
+                  initialValue: _conflict,
+                  decoration: const InputDecoration(
+                    labelText: 'Conflict policy',
+                    prefixIcon: Icon(Icons.rule_folder_outlined, size: 19),
                   ),
-                  DropdownMenuItem(value: 'skip', child: Text('Skip')),
-                  DropdownMenuItem(value: 'ask', child: Text('Ask')),
-                ],
-                onChanged: (v) => setState(() => _conflict = v ?? 'rename'),
-              ),
-            ],
+                  items: const [
+                    DropdownMenuItem(value: 'rename', child: Text('Rename')),
+                    DropdownMenuItem(
+                      value: 'overwrite',
+                      child: Text('Overwrite'),
+                    ),
+                    DropdownMenuItem(value: 'skip', child: Text('Skip')),
+                    DropdownMenuItem(value: 'ask', child: Text('Ask')),
+                  ],
+                  onChanged: (v) => setState(() => _conflict = v ?? 'rename'),
+                ),
+                const SizedBox(height: 16),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: FilledButton.icon(
+                    onPressed: _saveSettings,
+                    icon: const Icon(Icons.check_rounded, size: 18),
+                    label: const Text('Save'),
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
-      ),
-      const SizedBox(height: 22),
+      ],
+    );
+  }
 
+  Widget _buildSettingsTab(api.EngineSnapshot snap) {
+    final brightness = Theme.of(context).brightness;
+    final accent = RlsendColors.accent(brightness);
+    return _wrapContent([
       _buildSectionHeader('Transfer Engine'),
       Card(
         child: Padding(
@@ -1504,20 +1572,17 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   Container(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 10,
-                      vertical: 4,
+                      vertical: 3.5,
                     ),
                     decoration: BoxDecoration(
-                      color: RlsendColors.softTint(
-                        RlsendColors.primary,
-                        brightness,
-                      ),
+                      color: RlsendColors.softTint(accent, brightness),
                       borderRadius: BorderRadius.circular(999),
                     ),
                     child: Text(
                       '$_streams',
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontWeight: FontWeight.w700,
-                        color: RlsendColors.primary,
+                        color: accent,
                       ),
                     ),
                   ),
@@ -1546,7 +1611,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 keyboardType: TextInputType.number,
                 decoration: const InputDecoration(
                   labelText: 'Bandwidth limit (KB/s, 0 = unlimited)',
-                  prefixIcon: Icon(Icons.speed_rounded, size: 20),
+                  prefixIcon: Icon(Icons.speed_rounded, size: 19),
                 ),
               ),
             ],
@@ -1558,32 +1623,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         alignment: Alignment.centerRight,
         child: FilledButton.icon(
           onPressed: _saveSettings,
-          icon: const Icon(Icons.save_rounded, size: 18),
+          icon: const Icon(Icons.check_rounded, size: 18),
           label: const Text('Save settings'),
         ),
       ),
     ]);
-  }
-}
-
-class _InfoChip extends StatelessWidget {
-  const _InfoChip({required this.label});
-  final String label;
-
-  @override
-  Widget build(BuildContext context) {
-    final brightness = Theme.of(context).brightness;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-      decoration: BoxDecoration(
-        color: RlsendColors.muted(brightness),
-        borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: RlsendColors.border(brightness)),
-      ),
-      child: Text(
-        label,
-        style: Theme.of(context).textTheme.bodySmall?.copyWith(fontSize: 11.5),
-      ),
-    );
   }
 }

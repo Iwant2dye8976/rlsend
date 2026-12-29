@@ -16,6 +16,7 @@ const TAG_CHUNK: u8 = 4;
 const TAG_TEXT: u8 = 5;
 const TAG_DONE: u8 = 6;
 const TAG_ERROR: u8 = 7;
+const TAG_CANCEL_FILE: u8 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -98,6 +99,7 @@ pub enum Frame {
     Text(String),
     Done(Done),
     Error(String),
+    CancelFile(u32),
 }
 
 pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, frame: &Frame) -> io::Result<()> {
@@ -108,6 +110,7 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, frame: &Frame) -> io:
         Frame::Text(v) => (TAG_TEXT, encode_json(v)?),
         Frame::Done(v) => (TAG_DONE, encode_json(v)?),
         Frame::Error(v) => (TAG_ERROR, encode_json(v)?),
+        Frame::CancelFile(v) => (TAG_CANCEL_FILE, encode_json(v)?),
         Frame::Chunk(c) => {
             let len = CHUNK_HEADER_LEN
                 .checked_add(c.data.len())
@@ -167,6 +170,7 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Frame> {
         TAG_TEXT => Ok(Frame::Text(decode_json(&buf)?)),
         TAG_DONE => Ok(Frame::Done(decode_json(&buf)?)),
         TAG_ERROR => Ok(Frame::Error(decode_json(&buf)?)),
+        TAG_CANCEL_FILE => Ok(Frame::CancelFile(decode_json(&buf)?)),
         TAG_CHUNK => {
             if buf.len() < CHUNK_HEADER_LEN {
                 return Err(io::Error::new(
@@ -253,6 +257,7 @@ mod tests {
                 data: b"hello".to_vec(),
             }),
             Frame::Text("clip".into()),
+            Frame::CancelFile(42),
         ];
 
         let mut wire = Vec::new();

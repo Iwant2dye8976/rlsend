@@ -36,6 +36,7 @@ dependencies:
   cupertino_icons: ^1.0.8
   flutter_rust_bridge: 2.14.0-beta.2
   file_picker: ^13.6.3
+  android_file_picker: ^2.4.1
   desktop_drop: ^0.8.4
   qr_flutter: ^4.1.0
   path_provider: ^2.1.6

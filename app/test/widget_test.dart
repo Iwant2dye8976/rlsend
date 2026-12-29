@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rlsend_app/main.dart';
 import 'package:rlsend_app/src/rust/api.dart' as api;
+import 'package:rlsend_app/src/ui/file_icons.dart';
+import 'package:rlsend_app/src/ui/pair_device_card.dart';
 import 'package:rlsend_app/src/ui/theme.dart';
 import 'package:rlsend_app/src/ui/transfer_progress_panel.dart';
 
@@ -11,6 +13,21 @@ void main() {
     expect(find.text('rlsend'), findsOneWidget);
     expect(find.textContaining('missing dll'), findsOneWidget);
     expect(find.byType(NavigationRail), findsOneWidget);
+  });
+
+  test('visualForItem assigns distinct icons for file types and folders', () {
+    final audio = visualForItem('song.mp3', isFolder: false, brightness: Brightness.dark);
+    final image = visualForItem('photo.png', isFolder: false, brightness: Brightness.dark);
+    final exe = visualForItem('setup.exe', isFolder: false, brightness: Brightness.dark);
+    final zip = visualForItem('backup.zip', isFolder: false, brightness: Brightness.dark);
+    final folder = visualForItem('assets', isFolder: true, brightness: Brightness.dark);
+
+    expect(audio.kindLabel, 'Audio');
+    expect(image.kindLabel, 'Image');
+    expect(exe.kindLabel, 'App');
+    expect(zip.kindLabel, 'Archive');
+    expect(folder.kindLabel, 'Folder');
+    expect({audio.icon, image.icon, exe.icon, zip.icon, folder.icon}.length, 5);
   });
 
   test('groupTransferFiles separates standalone files and folders', () {
@@ -53,6 +70,98 @@ void main() {
     expect(formatEta(18), '18s left');
     expect(formatEta(135), '2m 15s left');
     expect(formatEta(3840), '1h 04m left');
+  });
+
+  testWidgets('StickyProgressBar shows overall metrics and send controls', (tester) async {
+    bool pausedToggled = false;
+    bool cancelled = false;
+    final progress = api.ProgressView(
+      direction: 'send',
+      peerName: 'pixel',
+      doneBytes: BigInt.from(500),
+      totalBytes: BigInt.from(1000),
+      doneFiles: 1,
+      totalFiles: 2,
+      bytesPerSec: BigInt.from(250),
+      etaSecs: BigInt.from(2),
+      paused: false,
+      files: const [],
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildRlsendTheme(Brightness.dark),
+        home: Scaffold(
+          body: StickyProgressBar(
+            progress: progress,
+            onTap: () {},
+            onTogglePause: () => pausedToggled = true,
+            onCancel: () => cancelled = true,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Sending to pixel'), findsOneWidget);
+    expect(find.text('50%'), findsOneWidget);
+    await tester.tap(find.byTooltip('Pause transfer'));
+    await tester.tap(find.byTooltip('Cancel all'));
+    expect(pausedToggled, true);
+    expect(cancelled, true);
+  });
+
+  testWidgets('TransferGroupRow supports per-item cancel and cancelled state', (tester) async {
+    bool cancelled = false;
+    final item = TransferGroupItem(
+      name: 'track.m4a',
+      isFolder: false,
+      files: [
+        api.FileProgressView(
+          relPath: 'track.m4a',
+          doneBytes: BigInt.from(400),
+          totalBytes: BigInt.from(1000),
+          completed: false,
+        ),
+      ],
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildRlsendTheme(Brightness.dark),
+        home: Scaffold(
+          body: TransferGroupRow(
+            item: item,
+            bytesPerSec: 200,
+            paused: false,
+            onCancel: () => cancelled = true,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('Cancel file'));
+    expect(cancelled, true);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildRlsendTheme(Brightness.dark),
+        home: Scaffold(
+          body: TransferGroupRow(
+            item: item,
+            bytesPerSec: 200,
+            paused: false,
+            cancelled: true,
+            onCancel: () {},
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Cancelled'), findsOneWidget);
+    expect(find.byTooltip('Cancel file'), findsNothing);
   });
 
   testWidgets('TransferProgressPanel shows receiver ETA and expands folders', (tester) async {
@@ -115,5 +224,56 @@ void main() {
 
     expect(find.text('one.bin'), findsOneWidget);
     expect(find.text('two.bin'), findsOneWidget);
+  });
+
+  testWidgets('PairDeviceCard prioritizes LAN IPv4 and toggles extra addresses', (tester) async {
+    String? copiedAddr;
+    bool uriCopied = false;
+    bool fpCopied = false;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildRlsendTheme(Brightness.dark),
+        home: Scaffold(
+          body: SizedBox(
+            width: 720,
+            child: PairDeviceCard(
+              pairingUri: 'rlsend://pair?ip=192.168.1.120&port=41234',
+              lanIps: const [
+                '2001:ee0:40e1:92cf::1',
+                '26.95.47.4',
+                '172.20.176.1',
+                '192.168.1.120',
+                'fdfd::1a5f:2f04',
+              ],
+              port: 41234,
+              fingerprint: '952805a7cd2c820fba49885dbcaf53d6ec6424247422c9472d8c7fda5ee75e0b',
+              onCopyUri: () => uriCopied = true,
+              onCopyAddress: (addr) => copiedAddr = addr,
+              onCopyFingerprint: () => fpCopied = true,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Pair this device'), findsOneWidget);
+    expect(find.text(':41234'), findsOneWidget);
+    expect(find.text('192.168.1.120'), findsOneWidget);
+    expect(find.text('+2 more'), findsOneWidget);
+    expect(find.text('2001:ee0:40e1:92cf::1'), findsNothing);
+
+    await tester.tap(find.text('+2 more'));
+    await tester.pumpAndSettle();
+    expect(find.text('2001:ee0:40e1:92cf::1'), findsOneWidget);
+
+    await tester.tap(find.text('192.168.1.120'));
+    await tester.tap(find.text('Copy'));
+    await tester.tap(find.text('952805a7cd2c820f…'));
+
+    expect(copiedAddr, '192.168.1.120:41234');
+    expect(uriCopied, true);
+    expect(fpCopied, true);
   });
 }

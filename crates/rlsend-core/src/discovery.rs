@@ -12,7 +12,7 @@ use tokio::task::JoinHandle;
 pub const MDNS_SERVICE_TYPE: &str = "_rlsend._tcp.local.";
 pub const DISCOVERY_MULTICAST_V4: Ipv4Addr = Ipv4Addr::new(239, 255, 41, 234);
 pub const DISCOVERY_PORT: u16 = 41235;
-const PEER_TTL_SECS: u64 = 15;
+const PEER_TTL_SECS: u64 = 35;
 const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +66,28 @@ pub fn local_lan_ips() -> Vec<IpAddr> {
     // Prefer IPv4 first for simplest LAN pairing/QR readability.
     ips.sort_by_key(|ip| if ip.is_ipv4() { 0 } else { 1 });
     ips
+}
+
+fn subnet_broadcast_addrs() -> Vec<SocketAddr> {
+    let Ok(ifaces) = if_addrs::get_if_addrs() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for iface in ifaces {
+        if iface.is_loopback() {
+            continue;
+        }
+        if let if_addrs::IfAddr::V4(v4) = iface.addr
+            && !v4.ip.is_link_local()
+            && let Some(bcast) = v4.broadcast
+        {
+            let sa = SocketAddr::V4(SocketAddrV4::new(bcast, DISCOVERY_PORT));
+            if !out.contains(&sa) {
+                out.push(sa);
+            }
+        }
+    }
+    out
 }
 
 pub fn encode_pairing_uri(ip: &str, port: u16, fp_hex: &str, name: &str) -> String {
@@ -321,18 +343,33 @@ async fn run_udp_discovery(
     })?;
     let mcast_addr = SocketAddr::V4(SocketAddrV4::new(DISCOVERY_MULTICAST_V4, DISCOVERY_PORT));
     let bcast_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, DISCOVERY_PORT));
+    let mut targets = vec![mcast_addr, bcast_addr];
+    for sb in subnet_broadcast_addrs() {
+        if !targets.contains(&sb) {
+            targets.push(sb);
+        }
+    }
 
     // Send an immediate probe so peers answer in ~ms instead of waiting for the next tick.
-    let _ = sock.send_to(&probe_payload, mcast_addr).await;
-    let _ = sock.send_to(&probe_payload, bcast_addr).await;
+    for target in &targets {
+        let _ = sock.send_to(&probe_payload, *target).await;
+    }
 
     let mut tick = tokio::time::interval(ANNOUNCE_INTERVAL);
     let mut buf = [0u8; 2048];
     loop {
         tokio::select! {
             _ = tick.tick(), if announce => {
-                let _ = sock.send_to(&payload, mcast_addr).await;
-                let _ = sock.send_to(&payload, bcast_addr).await;
+                // Refresh subnet broadcasts periodically in case Wi-Fi changed.
+                targets.truncate(2);
+                for sb in subnet_broadcast_addrs() {
+                    if !targets.contains(&sb) {
+                        targets.push(sb);
+                    }
+                }
+                for target in &targets {
+                    let _ = sock.send_to(&payload, *target).await;
+                }
             }
             res = sock.recv_from(&mut buf) => {
                 let Ok((n, src)) = res else { continue };
