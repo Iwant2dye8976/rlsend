@@ -1,0 +1,12 @@
+[package]
+name = "rlsend-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+rlsend-core = { path = "../rlsend-core" }
+rlsend-proto = { path = "../rlsend-proto" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "io-util"] }

@@ -1,0 +1,8 @@
+/target
+**/*.rs.bk
+*.rlsend.part
+*.rlsend.state
+.rlsend/
+graphify-out/
+app/android/app/src/main/jniLibs/
+.env

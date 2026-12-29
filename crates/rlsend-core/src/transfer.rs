@@ -1,0 +1,1310 @@
+use crate::identity::{
+    DeviceIdentity, client_config, hex_encode, peer_fingerprint, server_config,
+};
+use crate::path_safe::{rename_on_conflict, sanitize_rel_path};
+use crate::trust::TrustStore;
+use anyhow::{Context, Result, bail};
+use ring::rand::{SecureRandom, SystemRandom};
+use rlsend_proto::{
+    ChunkFrame, ConflictPolicy, DEFAULT_CHUNK_SIZE, Done, FileMeta, FileResume, Frame, Hello,
+    Offer, OfferReply, PROTO_VERSION, Role, compress_ranges, range_contains, read_frame,
+    write_frame,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::SeekFrom;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+use tokio::fs::{self, File, OpenOptions};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+const MAX_CHUNK_SIZE: u32 = 8 * 1024 * 1024;
+const PART_SUFFIX: &str = ".rlsend.part";
+const STATE_SUFFIX: &str = ".rlsend.state";
+
+const INCOMPRESSIBLE_EXTS: &[&str] = &[
+    "zip", "7z", "gz", "tgz", "txz", "tzst", "zst", "xz", "bz2", "rar", "br", "lz4", "exe",
+    "msi", "dmg", "apk", "ipa", "iso", "deb", "rpm", "cab", "whl", "jar", "nupkg", "docx",
+    "xlsx", "pptx", "jpg", "jpeg", "png", "webp", "gif", "avif", "heic", "mp4", "mkv", "mov",
+    "webm", "avi", "mp3", "aac", "ogg", "opus", "flac", "m4a", "pdf", "woff2",
+];
+
+const STATE_FLUSH_CHUNKS: u32 = 16;
+const STATE_FLUSH_INTERVAL: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone)]
+pub struct IncomingDecision {
+    pub accept: bool,
+    pub trust: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum TransferDirection {
+    Send,
+    Receive,
+}
+
+#[derive(Debug, Clone)]
+pub enum EngineEvent {
+    IncomingOffer {
+        id: String,
+        peer_name: String,
+        peer_fp: String,
+        files: Vec<String>,
+        total_bytes: u64,
+        text: Option<String>,
+    },
+    Progress {
+        direction: TransferDirection,
+        peer_name: String,
+        done_bytes: u64,
+        total_bytes: u64,
+        done_files: usize,
+        total_files: usize,
+        bytes_per_sec: u64,
+    },
+    TextReceived {
+        peer_name: String,
+        peer_fp: String,
+        text: String,
+    },
+    Completed {
+        direction: TransferDirection,
+        peer_name: String,
+        files: usize,
+        bytes: u64,
+    },
+    Error {
+        message: String,
+    },
+}
+
+/// Callback interface used by UIs (Flutter) to approve incoming offers without blocking Rust.
+pub type ApprovalFn = Arc<
+    dyn Fn(String, String, Vec<String>, u64, Option<String>) -> oneshot::Receiver<IncomingDecision>
+        + Send
+        + Sync,
+>;
+
+#[derive(Clone)]
+pub struct TransferControl {
+    pause_tx: watch::Sender<bool>,
+    cancel_tx: watch::Sender<bool>,
+}
+
+impl Default for TransferControl {
+    fn default() -> Self {
+        let (pause_tx, _) = watch::channel(false);
+        let (cancel_tx, _) = watch::channel(false);
+        Self { pause_tx, cancel_tx }
+    }
+}
+
+impl TransferControl {
+    pub fn set_paused(&self, paused: bool) {
+        self.pause_tx.send_replace(paused);
+    }
+
+    pub fn cancel(&self) {
+        self.cancel_tx.send_replace(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.cancel_tx.borrow()
+    }
+
+    async fn wait_gate(&self) -> Result<()> {
+        let mut pause_rx = self.pause_tx.subscribe();
+        let mut cancel_rx = self.cancel_tx.subscribe();
+        loop {
+            if *cancel_rx.borrow() {
+                bail!("transfer cancelled");
+            }
+            if !*pause_rx.borrow() {
+                return Ok(());
+            }
+            tokio::select! {
+                _ = pause_rx.changed() => {}
+                _ = cancel_rx.changed() => {}
+            }
+        }
+    }
+}
+
+/// Simple shared pacer enforcing an average byte/sec cap across parallel streams.
+struct RateLimiter {
+    bytes_per_sec: u64,
+    next_slot: Mutex<Instant>,
+}
+
+impl RateLimiter {
+    fn new(bytes_per_sec: u64) -> Self {
+        Self {
+            bytes_per_sec: bytes_per_sec.max(1024),
+            next_slot: Mutex::new(Instant::now()),
+        }
+    }
+
+    async fn acquire(&self, bytes: u64) {
+        let dur = Duration::from_secs_f64(bytes as f64 / self.bytes_per_sec as f64);
+        let wait = {
+            let mut next = self.next_slot.lock().await;
+            let now = Instant::now();
+            let scheduled = (*next).max(now);
+            *next = scheduled + dur;
+            scheduled.saturating_duration_since(now)
+        };
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct SendOptions {
+    pub addr: String,
+    pub device_name: String,
+    pub paths: Vec<PathBuf>,
+    pub streams: usize,
+    pub compress: bool,
+    pub chunk_size: u32,
+    pub conflict: ConflictPolicy,
+    pub pinned_fp: Option<[u8; 32]>,
+    pub max_bytes_per_sec: Option<u64>,
+    pub control: Option<TransferControl>,
+    pub events: Option<mpsc::UnboundedSender<EngineEvent>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SendStats {
+    pub files: usize,
+    pub bytes_raw: u64,
+    pub bytes_sent: u64,
+    pub skipped_chunks: usize,
+    pub elapsed: Duration,
+}
+
+#[derive(Clone)]
+pub struct ReceiveOptions {
+    pub bind: String,
+    pub device_name: String,
+    pub out_dir: PathBuf,
+    pub live_out_dir: Option<Arc<std::sync::RwLock<PathBuf>>>,
+    pub conflict: ConflictPolicy,
+    pub accept_all: bool,
+    pub trust_store: Option<TrustStore>,
+    pub approve: Option<ApprovalFn>,
+    pub events: Option<mpsc::UnboundedSender<EngineEvent>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ResumeState {
+    size: u64,
+    chunk_size: u32,
+    completed_ranges: Vec<(u32, u32)>,
+}
+
+struct FileRecvState {
+    final_path: PathBuf,
+    part_path: PathBuf,
+    state_path: PathBuf,
+    size: u64,
+    mtime_secs: i64,
+    total_chunks: u32,
+    overwrite: bool,
+    file: Option<File>,
+    completed: HashSet<u32>,
+    dirty_chunks: u32,
+    last_persist: Instant,
+    finalized: bool,
+}
+
+struct ActiveSession {
+    peer_fp: [u8; 32],
+    token: String,
+    chunk_size: u32,
+    files: HashMap<u32, Arc<Mutex<FileRecvState>>>,
+    done_notify: Notify,
+}
+
+type SessionMap = Arc<Mutex<HashMap<String, Arc<ActiveSession>>>>;
+
+pub fn is_incompressible(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| INCOMPRESSIBLE_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+fn total_chunks(size: u64, chunk_size: u32) -> u32 {
+    if size == 0 {
+        0
+    } else {
+        size.div_ceil(chunk_size as u64) as u32
+    }
+}
+
+fn chunk_expected_len(size: u64, chunk_size: u32, idx: u32) -> Option<u32> {
+    let cs = chunk_size as u64;
+    let offset = (idx as u64).checked_mul(cs)?;
+    if offset >= size {
+        return None;
+    }
+    Some((size - offset).min(cs) as u32)
+}
+
+fn random_token_hex() -> Result<String> {
+    let mut buf = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut buf)
+        .map_err(|_| anyhow::anyhow!("CSPRNG failed"))?;
+    Ok(hex_encode(&buf))
+}
+
+fn suffix_path(base: &Path, suffix: &str) -> PathBuf {
+    let mut os = base.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn mtime_secs(path: &Path) -> i64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Iteratively collect files from explicit file or directory paths, preserving relative names.
+/// Symlinks are skipped to avoid escaping the selected root.
+pub fn collect_files(inputs: &[PathBuf]) -> Result<Vec<(FileMeta, PathBuf)>> {
+    let mut out = Vec::new();
+    let mut next_id = 1u32;
+
+    for input in inputs {
+        let meta = std::fs::symlink_metadata(input)
+            .with_context(|| format!("stat {}", input.display()))?;
+        if meta.file_type().is_symlink() {
+            eprintln!("skipping symlink: {}", input.display());
+            continue;
+        }
+        if meta.is_file() {
+            let name = input
+                .file_name()
+                .with_context(|| format!("missing filename for {}", input.display()))?
+                .to_string_lossy()
+                .into_owned();
+            sanitize_rel_path(&name)?;
+            out.push((
+                FileMeta {
+                    id: next_id,
+                    rel_path: name,
+                    size: meta.len(),
+                    mtime_secs: mtime_secs(input),
+                },
+                input.clone(),
+            ));
+            next_id = next_id.checked_add(1).context("too many files")?;
+            continue;
+        }
+        if meta.is_dir() {
+            let root_name = input
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "folder".into());
+            let mut stack = vec![(input.clone(), root_name)];
+            while let Some((dir, rel_dir)) = stack.pop() {
+                for entry in std::fs::read_dir(&dir)
+                    .with_context(|| format!("read_dir {}", dir.display()))?
+                {
+                    let entry = entry?;
+                    let p = entry.path();
+                    let em = std::fs::symlink_metadata(&p)?;
+                    if em.file_type().is_symlink() {
+                        eprintln!("skipping symlink: {}", p.display());
+                        continue;
+                    }
+                    let fname = entry.file_name().to_string_lossy().into_owned();
+                    let rel = format!("{rel_dir}/{fname}");
+                    if em.is_dir() {
+                        stack.push((p, rel));
+                    } else if em.is_file() {
+                        sanitize_rel_path(&rel)?;
+                        out.push((
+                            FileMeta {
+                                id: next_id,
+                                rel_path: rel,
+                                size: em.len(),
+                                mtime_secs: mtime_secs(&p),
+                            },
+                            p,
+                        ));
+                        next_id = next_id.checked_add(1).context("too many files")?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+async fn connect_tls(
+    addr: &str,
+    id: &DeviceIdentity,
+    pinned_fp: Option<[u8; 32]>,
+) -> Result<(tokio_rustls::client::TlsStream<TcpStream>, [u8; 32])> {
+    let tcp = TcpStream::connect(addr)
+        .await
+        .with_context(|| format!("connect {addr}"))?;
+    let _ = tcp.set_nodelay(true);
+    let cfg = client_config(id, pinned_fp)?;
+    let connector = TlsConnector::from(cfg);
+    let sni = ServerName::try_from("rlsend.local".to_string())?;
+    let tls = connector.connect(sni, tcp).await.context("TLS handshake")?;
+    let fp = peer_fingerprint(tls.get_ref().1).context("server missing certificate")?;
+    Ok((tls, fp))
+}
+
+pub async fn send_text(
+    id: &DeviceIdentity,
+    addr: &str,
+    device_name: &str,
+    text: &str,
+    pinned_fp: Option<[u8; 32]>,
+) -> Result<()> {
+    let (mut stream, fp) = connect_tls(addr, id, pinned_fp).await?;
+    eprintln!("connected to {} (sha256:{})", addr, hex_encode(&fp));
+    write_frame(
+        &mut stream,
+        &Frame::Hello(Hello {
+            version: PROTO_VERSION,
+            device_name: device_name.to_string(),
+            role: Role::Control,
+            session_token: None,
+        }),
+    )
+    .await?;
+    write_frame(&mut stream, &Frame::Text(text.to_string())).await?;
+    match read_frame(&mut stream).await? {
+        Frame::Done(d) if d.ok => Ok(()),
+        Frame::Done(d) => bail!("remote rejected text: {}", d.message.unwrap_or_default()),
+        Frame::Error(e) => bail!("remote error: {e}"),
+        other => bail!("unexpected reply: {other:?}"),
+    }
+}
+
+pub async fn send_files(id: &DeviceIdentity, opts: SendOptions) -> Result<SendStats> {
+    let started = std::time::Instant::now();
+    let chunk_size = opts.chunk_size.clamp(1024, MAX_CHUNK_SIZE);
+    let items = collect_files(&opts.paths)?;
+    if items.is_empty() {
+        bail!("no files found to send");
+    }
+
+    let (mut ctrl, peer_fp) = connect_tls(&opts.addr, id, opts.pinned_fp).await?;
+    eprintln!("connected to {} (sha256:{})", opts.addr, hex_encode(&peer_fp));
+
+    write_frame(
+        &mut ctrl,
+        &Frame::Hello(Hello {
+            version: PROTO_VERSION,
+            device_name: opts.device_name.clone(),
+            role: Role::Control,
+            session_token: None,
+        }),
+    )
+    .await?;
+
+    let metas: Vec<FileMeta> = items.iter().map(|(m, _)| m.clone()).collect();
+    write_frame(
+        &mut ctrl,
+        &Frame::Offer(Offer {
+            files: metas,
+            chunk_size,
+            conflict: opts.conflict,
+        }),
+    )
+    .await?;
+
+    let reply = match read_frame(&mut ctrl).await? {
+        Frame::OfferReply(r) => r,
+        Frame::Error(e) => bail!("remote error: {e}"),
+        other => bail!("unexpected reply to offer: {other:?}"),
+    };
+    if !reply.accepted {
+        bail!(
+            "transfer rejected: {}",
+            reply.reason.unwrap_or_else(|| "declined".into())
+        );
+    }
+    let session_token = reply
+        .session_token
+        .context("missing session_token in OfferReply")?;
+
+    let resume_map: HashMap<u32, FileResume> =
+        reply.resume.into_iter().map(|r| (r.id, r)).collect();
+
+    let mut queue = VecDeque::new();
+    let mut stats = SendStats {
+        files: items.len(),
+        ..Default::default()
+    };
+
+    for (meta, path) in &items {
+        let resume = resume_map.get(&meta.id);
+        if resume.map(|r| r.skip).unwrap_or(false) {
+            continue;
+        }
+        let ranges = resume
+            .map(|r| r.completed_ranges.as_slice())
+            .unwrap_or(&[]);
+        let n = total_chunks(meta.size, chunk_size);
+        for idx in 0..n {
+            if range_contains(ranges, idx) {
+                stats.skipped_chunks += 1;
+                continue;
+            }
+            let len = chunk_expected_len(meta.size, chunk_size, idx).unwrap();
+            stats.bytes_raw += len as u64;
+            queue.push_back((meta.id, path.clone(), idx, len));
+        }
+    }
+
+    if !queue.is_empty() {
+        let worker_count = opts.streams.max(1).min(queue.len());
+        let total_raw = stats.bytes_raw;
+        let total_files = items.len();
+        let done_bytes = Arc::new(AtomicU64::new(0));
+        let queue = Arc::new(Mutex::new(queue));
+        let limiter = opts
+            .max_bytes_per_sec
+            .filter(|&v| v > 0)
+            .map(|v| Arc::new(RateLimiter::new(v)));
+        let control = opts.control.clone();
+        let events = opts.events.clone();
+        let peer_label = opts.addr.clone();
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let id = id.clone();
+            let addr = opts.addr.clone();
+            let dev = opts.device_name.clone();
+            let token = session_token.clone();
+            let queue = queue.clone();
+            let compress = opts.compress;
+            let limiter = limiter.clone();
+            let control = control.clone();
+            let events = events.clone();
+            let done_bytes = done_bytes.clone();
+            let peer_label = peer_label.clone();
+            handles.push(tokio::spawn(async move {
+                // Pin worker connections to the exact control peer certificate fingerprint.
+                let (mut ws, _) = connect_tls(&addr, &id, Some(peer_fp)).await?;
+                write_frame(
+                    &mut ws,
+                    &Frame::Hello(Hello {
+                        version: PROTO_VERSION,
+                        device_name: dev,
+                        role: Role::Worker,
+                        session_token: Some(token),
+                    }),
+                )
+                .await?;
+                let mut bytes_sent = 0u64;
+                let mut open_files: HashMap<u32, File> = HashMap::new();
+                let mut skip_compress: HashSet<u32> = HashSet::new();
+                loop {
+                    if let Some(ctrl) = &control {
+                        ctrl.wait_gate().await?;
+                    }
+                    let job = queue.lock().await.pop_front();
+                    let Some((file_id, path, chunk_idx, raw_len)) = job else {
+                        break;
+                    };
+                    let f = match open_files.get_mut(&file_id) {
+                        Some(existing) => existing,
+                        None => {
+                            let mut opened = File::open(&path)
+                                .await
+                                .with_context(|| format!("open {}", path.display()))?;
+                            opened.set_max_buf_size(chunk_size as usize);
+                            open_files.entry(file_id).or_insert(opened)
+                        }
+                    };
+                    f.seek(SeekFrom::Start(chunk_idx as u64 * chunk_size as u64))
+                        .await?;
+                    let mut raw = vec![0u8; raw_len as usize];
+                    f.read_exact(&mut raw).await?;
+                    let hash = *blake3::hash(&raw).as_bytes();
+                    let (data, compressed) =
+                        if compress && !is_incompressible(&path) && !skip_compress.contains(&file_id) {
+                            match zstd::bulk::compress(&raw, 1) {
+                                Ok(z) if z.len() < raw.len() * 19 / 20 => (z, true),
+                                _ => {
+                                    // Stop retrying zstd on this file once a chunk fails to compress meaningfully.
+                                    skip_compress.insert(file_id);
+                                    (raw, false)
+                                }
+                            }
+                        } else {
+                            (raw, false)
+                        };
+                    if let Some(lim) = &limiter {
+                        lim.acquire(data.len() as u64).await;
+                    }
+                    bytes_sent += data.len() as u64;
+                    write_frame(
+                        &mut ws,
+                        &Frame::Chunk(ChunkFrame {
+                            file_id,
+                            chunk_idx,
+                            raw_len,
+                            compressed,
+                            hash,
+                            data,
+                        }),
+                    )
+                    .await?;
+                    let done_now = done_bytes.fetch_add(raw_len as u64, Ordering::Relaxed) + raw_len as u64;
+                    if let Some(tx) = &events {
+                        let secs = started.elapsed().as_secs_f64().max(0.001);
+                        let _ = tx.send(EngineEvent::Progress {
+                            direction: TransferDirection::Send,
+                            peer_name: peer_label.clone(),
+                            done_bytes: done_now,
+                            total_bytes: total_raw,
+                            done_files: if done_now >= total_raw { total_files } else { 0 },
+                            total_files,
+                            bytes_per_sec: (done_now as f64 / secs) as u64,
+                        });
+                    }
+                }
+                // Wait for worker-level Done ack so receiver has finished verifying and finalizing.
+                write_frame(
+                    &mut ws,
+                    &Frame::Done(Done {
+                        ok: true,
+                        message: None,
+                    }),
+                )
+                .await?;
+                match read_frame(&mut ws).await? {
+                    Frame::Done(d) if d.ok => Ok::<u64, anyhow::Error>(bytes_sent),
+                    Frame::Done(d) => bail!("worker failed: {}", d.message.unwrap_or_default()),
+                    Frame::Error(e) => bail!("worker error: {e}"),
+                    other => bail!("unexpected worker reply: {other:?}"),
+                }
+            }));
+        }
+        for h in handles {
+            stats.bytes_sent += h.await.context("worker panicked")??;
+        }
+    }
+
+    write_frame(
+        &mut ctrl,
+        &Frame::Done(Done {
+            ok: true,
+            message: None,
+        }),
+    )
+    .await?;
+    match read_frame(&mut ctrl).await? {
+        Frame::Done(d) if d.ok => {
+            stats.elapsed = started.elapsed();
+            if let Some(tx) = &opts.events {
+                let _ = tx.send(EngineEvent::Completed {
+                    direction: TransferDirection::Send,
+                    peer_name: opts.addr.clone(),
+                    files: stats.files,
+                    bytes: stats.bytes_raw,
+                });
+            }
+            Ok(stats)
+        }
+        Frame::Done(d) => bail!("receiver failed: {}", d.message.unwrap_or_default()),
+        Frame::Error(e) => bail!("receiver error: {e}"),
+        other => bail!("unexpected final frame: {other:?}"),
+    }
+}
+
+pub async fn serve(id: DeviceIdentity, opts: ReceiveOptions) -> Result<()> {
+    let listener = TcpListener::bind(&opts.bind)
+        .await
+        .with_context(|| format!("bind {}", opts.bind))?;
+    serve_on_listener(id, opts, listener).await
+}
+
+fn resolve_out_dir(opts: &ReceiveOptions) -> PathBuf {
+    opts.live_out_dir
+        .as_ref()
+        .map(|l| l.read().unwrap().clone())
+        .unwrap_or_else(|| opts.out_dir.clone())
+}
+
+pub async fn serve_on_listener(
+    id: DeviceIdentity,
+    opts: ReceiveOptions,
+    listener: TcpListener,
+) -> Result<()> {
+    let initial_out = resolve_out_dir(&opts);
+    fs::create_dir_all(&initial_out)
+        .await
+        .with_context(|| format!("create out_dir {}", initial_out.display()))?;
+    let acceptor = TlsAcceptor::from(server_config(&id)?);
+    let sessions: SessionMap = Arc::new(Mutex::new(HashMap::new()));
+    let opts = Arc::new(opts);
+
+    eprintln!(
+        "listening on {} (sha256:{})",
+        listener.local_addr()?,
+        hex_encode(&id.fingerprint)
+    );
+
+    loop {
+        let (tcp, addr) = listener.accept().await?;
+        let _ = tcp.set_nodelay(true);
+        let acceptor = acceptor.clone();
+        let sessions = sessions.clone();
+        let opts = opts.clone();
+        tokio::spawn(async move {
+            let tls = match acceptor.accept(tcp).await {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("TLS accept failed from {addr}: {e}");
+                    return;
+                }
+            };
+            if let Err(e) = handle_conn(tls, opts, sessions).await {
+                eprintln!("connection {addr} error: {e:#}");
+            }
+        });
+    }
+}
+
+async fn handle_conn(
+    mut stream: tokio_rustls::server::TlsStream<TcpStream>,
+    opts: Arc<ReceiveOptions>,
+    sessions: SessionMap,
+) -> Result<()> {
+    let peer_fp = peer_fingerprint(stream.get_ref().1).context("client missing certificate")?;
+    let hello = match read_frame(&mut stream).await? {
+        Frame::Hello(h) => h,
+        other => bail!("expected Hello, got {other:?}"),
+    };
+    if hello.version != PROTO_VERSION {
+        let msg = format!("unsupported protocol version {}", hello.version);
+        let _ = write_frame(&mut stream, &Frame::Error(msg.clone())).await;
+        bail!(msg);
+    }
+
+    match hello.role {
+        Role::Worker => {
+            let token = hello.session_token.context("worker missing session_token")?;
+            let token_hash = blake3::hash(token.as_bytes());
+            let session = sessions
+                .lock()
+                .await
+                .values()
+                .find(|s| {
+                    // blake3::Hash::eq is constant-time and length-hiding.
+                    s.peer_fp == peer_fp && blake3::hash(s.token.as_bytes()) == token_hash
+                })
+                .cloned()
+                .context("invalid or unauthorized worker session token")?;
+            handle_worker(stream, session).await
+        }
+        Role::Control => handle_control(stream, peer_fp, hello.device_name, opts, sessions).await,
+    }
+}
+
+async fn handle_control(
+    mut stream: tokio_rustls::server::TlsStream<TcpStream>,
+    peer_fp: [u8; 32],
+    peer_name: String,
+    opts: Arc<ReceiveOptions>,
+    sessions: SessionMap,
+) -> Result<()> {
+    let fp_hex = hex_encode(&peer_fp);
+    let first = read_frame(&mut stream).await?;
+    match first {
+        Frame::Text(text) => {
+            if !confirm_accept(
+                &opts,
+                &peer_name,
+                &peer_fp,
+                &fp_hex,
+                Vec::new(),
+                text.len() as u64,
+                Some(text.clone()),
+            )
+            .await?
+            {
+                write_frame(
+                    &mut stream,
+                    &Frame::Done(Done {
+                        ok: false,
+                        message: Some("rejected".into()),
+                    }),
+                )
+                .await?;
+                return Ok(());
+            }
+            if let Some(tx) = &opts.events {
+                let _ = tx.send(EngineEvent::TextReceived {
+                    peer_name: peer_name.clone(),
+                    peer_fp: fp_hex.clone(),
+                    text: text.clone(),
+                });
+            } else {
+                println!("[text from {peer_name} sha256:{}]\n{text}", &fp_hex[..12]);
+            }
+            write_frame(
+                &mut stream,
+                &Frame::Done(Done {
+                    ok: true,
+                    message: None,
+                }),
+            )
+            .await?;
+            Ok(())
+        }
+        Frame::Offer(offer) => {
+            if offer.chunk_size == 0 || offer.chunk_size > MAX_CHUNK_SIZE {
+                let msg = format!("invalid chunk_size {}", offer.chunk_size);
+                write_frame(&mut stream, &Frame::Error(msg.clone())).await?;
+                bail!(msg);
+            }
+            let file_names: Vec<String> = offer.files.iter().map(|f| f.rel_path.clone()).collect();
+            let offer_bytes: u64 = offer.files.iter().map(|f| f.size).sum();
+            let offer_count = offer.files.len();
+            if !confirm_accept(
+                &opts,
+                &peer_name,
+                &peer_fp,
+                &fp_hex,
+                file_names,
+                offer_bytes,
+                None,
+            )
+            .await?
+            {
+                write_frame(
+                    &mut stream,
+                    &Frame::OfferReply(OfferReply {
+                        accepted: false,
+                        reason: Some("rejected by user".into()),
+                        session_token: None,
+                        resume: Vec::new(),
+                    }),
+                )
+                .await?;
+                return Ok(());
+            }
+
+            let policy = if offer.conflict == ConflictPolicy::Ask {
+                opts.conflict
+            } else {
+                offer.conflict
+            };
+
+            let out_dir = resolve_out_dir(&opts);
+            fs::create_dir_all(&out_dir)
+                .await
+                .with_context(|| format!("create out_dir {}", out_dir.display()))?;
+            let mut resume_out = Vec::with_capacity(offer.files.len());
+            let mut file_states = HashMap::new();
+
+            for meta in offer.files {
+                let rel = sanitize_rel_path(&meta.rel_path)
+                    .with_context(|| format!("rejected unsafe path {:?}", meta.rel_path))?;
+                let mut final_path = out_dir.join(&rel);
+                if let Some(parent) = final_path.parent() {
+                    fs::create_dir_all(parent).await?;
+                }
+
+                let mut overwrite = false;
+                if final_path.exists() {
+                    match policy {
+                        ConflictPolicy::Skip => {
+                            resume_out.push(FileResume {
+                                id: meta.id,
+                                completed_ranges: Vec::new(),
+                                skip: true,
+                            });
+                            continue;
+                        }
+                        ConflictPolicy::Rename | ConflictPolicy::Ask => {
+                            final_path = rename_on_conflict(&final_path);
+                        }
+                        ConflictPolicy::Overwrite => {
+                            overwrite = true;
+                        }
+                    }
+                }
+
+                let n_chunks = total_chunks(meta.size, offer.chunk_size);
+                if n_chunks == 0 {
+                    let f = OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .truncate(true)
+                        .open(&final_path)
+                        .await?;
+                    drop(f);
+                    apply_mtime(&final_path, meta.mtime_secs);
+                    resume_out.push(FileResume {
+                        id: meta.id,
+                        completed_ranges: Vec::new(),
+                        skip: true,
+                    });
+                    continue;
+                }
+
+                let part_path = suffix_path(&final_path, PART_SUFFIX);
+                let state_path = suffix_path(&final_path, STATE_SUFFIX);
+                let mut completed = HashSet::new();
+                if part_path.exists() && state_path.exists() {
+                    if let Ok(bytes) = fs::read(&state_path).await
+                        && let Ok(st) = serde_json::from_slice::<ResumeState>(&bytes)
+                        && st.size == meta.size
+                        && st.chunk_size == offer.chunk_size
+                    {
+                        for (s, e) in st.completed_ranges {
+                            for i in s..e.min(n_chunks) {
+                                completed.insert(i);
+                            }
+                        }
+                    }
+                }
+
+                let mut file = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .read(true)
+                    .open(&part_path)
+                    .await?;
+                file.set_max_buf_size(offer.chunk_size as usize);
+                let ranges = compress_ranges(completed.iter().copied().collect());
+                let already_done = completed.len() as u32 == n_chunks;
+                let mut state = FileRecvState {
+                    final_path,
+                    part_path,
+                    state_path,
+                    size: meta.size,
+                    mtime_secs: meta.mtime_secs,
+                    total_chunks: n_chunks,
+                    overwrite,
+                    file: Some(file),
+                    completed,
+                    dirty_chunks: 0,
+                    last_persist: Instant::now(),
+                    finalized: false,
+                };
+                if already_done {
+                    finalize_file(&mut state).await?;
+                    resume_out.push(FileResume {
+                        id: meta.id,
+                        completed_ranges: ranges,
+                        skip: true,
+                    });
+                    continue;
+                }
+                resume_out.push(FileResume {
+                    id: meta.id,
+                    completed_ranges: ranges,
+                    skip: false,
+                });
+                file_states.insert(meta.id, Arc::new(Mutex::new(state)));
+            }
+
+            let token = random_token_hex()?;
+            let session = Arc::new(ActiveSession {
+                peer_fp,
+                token: token.clone(),
+                chunk_size: offer.chunk_size,
+                files: file_states,
+                done_notify: Notify::new(),
+            });
+            sessions.lock().await.insert(token.clone(), session.clone());
+
+            write_frame(
+                &mut stream,
+                &Frame::OfferReply(OfferReply {
+                    accepted: true,
+                    reason: None,
+                    session_token: Some(token.clone()),
+                    resume: resume_out,
+                }),
+            )
+            .await?;
+
+            let res = match read_frame(&mut stream).await {
+                Ok(Frame::Done(d)) if d.ok => {
+                    let mut missing = 0usize;
+                    for f in session.files.values() {
+                        let st = f.lock().await;
+                        if !st.finalized {
+                            missing += 1;
+                        }
+                    }
+                    if missing == 0 {
+                        if let Some(tx) = &opts.events {
+                            let _ = tx.send(EngineEvent::Completed {
+                                direction: TransferDirection::Receive,
+                                peer_name: peer_name.clone(),
+                                files: offer_count,
+                                bytes: offer_bytes,
+                            });
+                        }
+                        write_frame(
+                            &mut stream,
+                            &Frame::Done(Done {
+                                ok: true,
+                                message: None,
+                            }),
+                        )
+                        .await
+                        .map_err(Into::into)
+                    } else {
+                        let msg = format!("{missing} file(s) incomplete");
+                        let _ = write_frame(
+                            &mut stream,
+                            &Frame::Done(Done {
+                                ok: false,
+                                message: Some(msg.clone()),
+                            }),
+                        )
+                        .await;
+                        Err(anyhow::anyhow!(msg))
+                    }
+                }
+                Ok(other) => Err(anyhow::anyhow!("unexpected control frame: {other:?}")),
+                Err(e) => Err(e.into()),
+            };
+
+            sessions.lock().await.remove(&token);
+            session.done_notify.notify_waiters();
+            res
+        }
+        other => bail!("unexpected initial frame: {other:?}"),
+    }
+}
+
+async fn handle_worker(
+    mut stream: tokio_rustls::server::TlsStream<TcpStream>,
+    session: Arc<ActiveSession>,
+) -> Result<()> {
+    loop {
+        let frame = match read_frame(&mut stream).await {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        if matches!(frame, Frame::Done(_)) {
+            for file_arc in session.files.values() {
+                let mut st = file_arc.lock().await;
+                if !st.finalized && st.dirty_chunks > 0 {
+                    persist_state(&mut st, session.chunk_size).await?;
+                }
+            }
+            write_frame(
+                &mut stream,
+                &Frame::Done(Done {
+                    ok: true,
+                    message: None,
+                }),
+            )
+            .await?;
+            return Ok(());
+        }
+        let Frame::Chunk(chunk) = frame else {
+            bail!("expected Chunk on worker stream, got {frame:?}");
+        };
+        if chunk.raw_len > session.chunk_size {
+            bail!("chunk raw_len exceeds negotiated chunk_size");
+        }
+        let file_arc = session
+            .files
+            .get(&chunk.file_id)
+            .cloned()
+            .context("unknown file_id in chunk")?;
+
+        let raw = if chunk.compressed {
+            zstd::bulk::decompress(&chunk.data, chunk.raw_len as usize)
+                .context("zstd decompress failed")?
+        } else {
+            chunk.data
+        };
+        if raw.len() != chunk.raw_len as usize {
+            bail!("chunk length mismatch");
+        }
+        if *blake3::hash(&raw).as_bytes() != chunk.hash {
+            bail!(
+                "BLAKE3 mismatch on file {} chunk {}",
+                chunk.file_id,
+                chunk.chunk_idx
+            );
+        }
+
+        let mut st = file_arc.lock().await;
+        if st.finalized {
+            continue;
+        }
+        let expected = chunk_expected_len(st.size, session.chunk_size, chunk.chunk_idx)
+            .context("chunk_idx out of range")?;
+        if expected != chunk.raw_len {
+            bail!("unexpected chunk size for file {} chunk {}", chunk.file_id, chunk.chunk_idx);
+        }
+        let offset = chunk.chunk_idx as u64 * session.chunk_size as u64;
+        let f = st.file.as_mut().context("part file already closed")?;
+        f.seek(SeekFrom::Start(offset)).await?;
+        f.write_all(&raw).await?;
+        st.completed.insert(chunk.chunk_idx);
+        st.dirty_chunks += 1;
+
+        if st.completed.len() as u32 == st.total_chunks {
+            finalize_file(&mut st).await?;
+        } else if st.dirty_chunks >= STATE_FLUSH_CHUNKS
+            || st.last_persist.elapsed() >= STATE_FLUSH_INTERVAL
+        {
+            persist_state(&mut st, session.chunk_size).await?;
+        }
+    }
+}
+
+async fn persist_state(st: &mut FileRecvState, chunk_size: u32) -> Result<()> {
+    let state = ResumeState {
+        size: st.size,
+        chunk_size,
+        completed_ranges: compress_ranges(st.completed.iter().copied().collect()),
+    };
+    let tmp = suffix_path(&st.state_path, ".tmp");
+    let data = serde_json::to_vec(&state)?;
+    fs::write(&tmp, data).await?;
+    if st.state_path.exists() {
+        let _ = fs::remove_file(&st.state_path).await;
+    }
+    fs::rename(&tmp, &st.state_path).await?;
+    st.dirty_chunks = 0;
+    st.last_persist = Instant::now();
+    Ok(())
+}
+
+async fn finalize_file(st: &mut FileRecvState) -> Result<()> {
+    if let Some(mut f) = st.file.take() {
+        f.set_len(st.size).await?;
+        f.flush().await?;
+        f.sync_all().await?;
+    }
+    if st.overwrite && st.final_path.exists() {
+        fs::remove_file(&st.final_path).await?;
+    }
+    fs::rename(&st.part_path, &st.final_path).await?;
+    let _ = fs::remove_file(&st.state_path).await;
+    apply_mtime(&st.final_path, st.mtime_secs);
+    st.finalized = true;
+    Ok(())
+}
+
+fn apply_mtime(path: &Path, secs: i64) {
+    if secs <= 0 {
+        return;
+    }
+    let t = UNIX_EPOCH + Duration::from_secs(secs as u64);
+    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
+        let _ = f.set_modified(t);
+    }
+}
+
+async fn confirm_accept(
+    opts: &ReceiveOptions,
+    peer_name: &str,
+    peer_fp: &[u8; 32],
+    fp_hex: &str,
+    files: Vec<String>,
+    total_bytes: u64,
+    text: Option<String>,
+) -> Result<bool> {
+    if opts.accept_all {
+        return Ok(true);
+    }
+    if let Some(store) = &opts.trust_store
+        && store.is_trusted(peer_fp)
+    {
+        return Ok(true);
+    }
+    if let Some(approve) = &opts.approve {
+        let rx = approve(peer_name.to_string(), fp_hex.to_string(), files, total_bytes, text);
+        let Ok(decision) = rx.await else {
+            return Ok(false);
+        };
+        if decision.accept && decision.trust
+            && let Some(store) = &opts.trust_store
+        {
+            let _ = store.trust(fp_hex, peer_name);
+        }
+        return Ok(decision.accept);
+    }
+    let what = if text.is_some() {
+        "text snippet".to_string()
+    } else {
+        format!("{} file(s) ({} bytes)", files.len(), total_bytes)
+    };
+    let peer_name_owned = peer_name.to_string();
+    let short_fp = fp_hex[..16].to_string();
+    tokio::task::spawn_blocking(move || {
+        eprint!("Accept {what} from {peer_name_owned} (sha256:{short_fp})? [y/N] ");
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        Ok::<bool, anyhow::Error>(matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
+    })
+    .await
+    .context("prompt task failed")?
+}
+
+// Re-export for convenience in tests and callers.
+pub fn default_chunk_size() -> u32 {
+    DEFAULT_CHUNK_SIZE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::generate_identity;
+
+    #[tokio::test]
+    async fn loopback_parallel_folder_and_resume() {
+        let base = std::env::temp_dir().join(format!("rlsend-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let nested = src.join("sub");
+        let out = base.join("out");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        let text_data = "hello rlsend! ".repeat(50_000); // ~700 KiB compressible
+        let empty_path = src.join("empty.txt");
+        let text_path = src.join("notes.txt");
+        let bin_path = nested.join("blob.bin");
+        let bin_data: Vec<u8> = (0..(150_000u32)).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
+        std::fs::write(&empty_path, b"").unwrap();
+        std::fs::write(&text_path, text_data.as_bytes()).unwrap();
+        std::fs::write(&bin_path, &bin_data).unwrap();
+
+        let srv_id = generate_identity("srv").unwrap();
+        let cli_id = generate_identity("cli").unwrap();
+        let srv_fp = srv_id.fingerprint;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let srv = tokio::spawn(serve_on_listener(
+            srv_id,
+            ReceiveOptions {
+                bind: addr.clone(),
+                device_name: "srv".into(),
+                out_dir: out.clone(),
+                live_out_dir: None,
+                conflict: ConflictPolicy::Rename,
+                accept_all: true,
+                trust_store: None,
+                approve: None,
+                events: None,
+            },
+            listener,
+        ));
+
+        // Send folder with small chunk size so multiple parallel chunks run.
+        let stats = send_files(
+            &cli_id,
+            SendOptions {
+                addr: addr.clone(),
+                device_name: "cli".into(),
+                paths: vec![src.clone()],
+                streams: 4,
+                compress: true,
+                chunk_size: 64 * 1024,
+                conflict: ConflictPolicy::Rename,
+                pinned_fp: Some(srv_fp),
+                max_bytes_per_sec: None,
+                control: None,
+                events: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(stats.files, 3);
+        assert!(stats.bytes_sent < stats.bytes_raw, "expected zstd savings on text");
+        assert_eq!(std::fs::read(out.join("src/empty.txt")).unwrap(), b"");
+        assert_eq!(std::fs::read(out.join("src/notes.txt")).unwrap(), text_data.as_bytes());
+        assert_eq!(std::fs::read(out.join("src/sub/blob.bin")).unwrap(), bin_data);
+
+        // Pre-seed a .part + .state to verify resume skips already-verified chunks.
+        let resume_src = base.join("resume.bin");
+        let resume_data: Vec<u8> = (0..(130_000u32)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&resume_src, &resume_data).unwrap();
+        let part = suffix_path(&out.join("resume.bin"), PART_SUFFIX);
+        let state = suffix_path(&out.join("resume.bin"), STATE_SUFFIX);
+        std::fs::write(&part, &resume_data[..65536]).unwrap();
+        std::fs::write(
+            &state,
+            serde_json::to_vec(&ResumeState {
+                size: resume_data.len() as u64,
+                chunk_size: 65536,
+                completed_ranges: vec![(0, 1)],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let rstats = send_files(
+            &cli_id,
+            SendOptions {
+                addr: addr.clone(),
+                device_name: "cli".into(),
+                paths: vec![resume_src],
+                streams: 2,
+                compress: false,
+                chunk_size: 65536,
+                conflict: ConflictPolicy::Rename,
+                pinned_fp: Some(srv_fp),
+                max_bytes_per_sec: None,
+                control: None,
+                events: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(rstats.skipped_chunks, 1);
+        assert_eq!(std::fs::read(out.join("resume.bin")).unwrap(), resume_data);
+        assert!(!part.exists());
+        assert!(!state.exists());
+
+        // Verify text snippet path.
+        send_text(&cli_id, &addr, "cli", "hi lan", Some(srv_fp))
+            .await
+            .unwrap();
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn rate_limiter_and_cancel_work() {
+        let lim = RateLimiter::new(200_000);
+        let t0 = Instant::now();
+        lim.acquire(20_000).await;
+        lim.acquire(20_000).await;
+        assert!(t0.elapsed() >= Duration::from_millis(90));
+
+        let ctrl = TransferControl::default();
+        ctrl.cancel();
+        assert!(ctrl.wait_gate().await.is_err());
+    }
+}
