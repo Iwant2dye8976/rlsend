@@ -33,13 +33,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ProgressView dco_decode_box_autoadd_progress_view(dynamic raw);
 
   @protected
+  BigInt dco_decode_box_autoadd_u_64(dynamic raw);
+
+  @protected
   EngineSnapshot dco_decode_engine_snapshot(dynamic raw);
+
+  @protected
+  FileProgressView dco_decode_file_progress_view(dynamic raw);
 
   @protected
   IncomingOfferView dco_decode_incoming_offer_view(dynamic raw);
 
   @protected
   List<String> dco_decode_list_String(dynamic raw);
+
+  @protected
+  List<FileProgressView> dco_decode_list_file_progress_view(dynamic raw);
 
   @protected
   List<IncomingOfferView> dco_decode_list_incoming_offer_view(dynamic raw);
@@ -61,6 +70,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ProgressView? dco_decode_opt_box_autoadd_progress_view(dynamic raw);
+
+  @protected
+  BigInt? dco_decode_opt_box_autoadd_u_64(dynamic raw);
 
   @protected
   PairTarget dco_decode_pair_target(dynamic raw);
@@ -110,7 +122,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  BigInt sse_decode_box_autoadd_u_64(SseDeserializer deserializer);
+
+  @protected
   EngineSnapshot sse_decode_engine_snapshot(SseDeserializer deserializer);
+
+  @protected
+  FileProgressView sse_decode_file_progress_view(SseDeserializer deserializer);
 
   @protected
   IncomingOfferView sse_decode_incoming_offer_view(
@@ -119,6 +137,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<String> sse_decode_list_String(SseDeserializer deserializer);
+
+  @protected
+  List<FileProgressView> sse_decode_list_file_progress_view(
+    SseDeserializer deserializer,
+  );
 
   @protected
   List<IncomingOfferView> sse_decode_list_incoming_offer_view(
@@ -148,6 +171,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ProgressView? sse_decode_opt_box_autoadd_progress_view(
     SseDeserializer deserializer,
   );
+
+  @protected
+  BigInt? sse_decode_opt_box_autoadd_u_64(SseDeserializer deserializer);
 
   @protected
   PairTarget sse_decode_pair_target(SseDeserializer deserializer);
@@ -204,8 +230,17 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_u_64(BigInt self, SseSerializer serializer);
+
+  @protected
   void sse_encode_engine_snapshot(
     EngineSnapshot self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_file_progress_view(
+    FileProgressView self,
     SseSerializer serializer,
   );
 
@@ -217,6 +252,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_list_String(List<String> self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_list_file_progress_view(
+    List<FileProgressView> self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_list_incoming_offer_view(
@@ -253,6 +294,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     ProgressView? self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_opt_box_autoadd_u_64(BigInt? self, SseSerializer serializer);
 
   @protected
   void sse_encode_pair_target(PairTarget self, SseSerializer serializer);

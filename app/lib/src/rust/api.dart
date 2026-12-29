@@ -8,7 +8,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 // These functions are ignored because they are not marked as `pub`: `build_snapshot`, `empty_snapshot`, `parse_conflict`, `resolve_target`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Engine`, `SharedState`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
 Future<EngineSnapshot> initEngine({
   required String configDir,
@@ -152,6 +152,37 @@ class EngineSnapshot {
           lastError == other.lastError;
 }
 
+class FileProgressView {
+  final String relPath;
+  final BigInt doneBytes;
+  final BigInt totalBytes;
+  final bool completed;
+
+  const FileProgressView({
+    required this.relPath,
+    required this.doneBytes,
+    required this.totalBytes,
+    required this.completed,
+  });
+
+  @override
+  int get hashCode =>
+      relPath.hashCode ^
+      doneBytes.hashCode ^
+      totalBytes.hashCode ^
+      completed.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FileProgressView &&
+          runtimeType == other.runtimeType &&
+          relPath == other.relPath &&
+          doneBytes == other.doneBytes &&
+          totalBytes == other.totalBytes &&
+          completed == other.completed;
+}
+
 class IncomingOfferView {
   final String id;
   final String peerName;
@@ -266,7 +297,9 @@ class ProgressView {
   final int doneFiles;
   final int totalFiles;
   final BigInt bytesPerSec;
+  final BigInt? etaSecs;
   final bool paused;
+  final List<FileProgressView> files;
 
   const ProgressView({
     required this.direction,
@@ -276,7 +309,9 @@ class ProgressView {
     required this.doneFiles,
     required this.totalFiles,
     required this.bytesPerSec,
+    this.etaSecs,
     required this.paused,
+    required this.files,
   });
 
   @override
@@ -288,7 +323,9 @@ class ProgressView {
       doneFiles.hashCode ^
       totalFiles.hashCode ^
       bytesPerSec.hashCode ^
-      paused.hashCode;
+      etaSecs.hashCode ^
+      paused.hashCode ^
+      files.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -302,7 +339,9 @@ class ProgressView {
           doneFiles == other.doneFiles &&
           totalFiles == other.totalFiles &&
           bytesPerSec == other.bytesPerSec &&
-          paused == other.paused;
+          etaSecs == other.etaSecs &&
+          paused == other.paused &&
+          files == other.files;
 }
 
 class SettingsView {

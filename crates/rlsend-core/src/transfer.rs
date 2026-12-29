@@ -15,7 +15,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::fs::{self, File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -37,6 +36,15 @@ const INCOMPRESSIBLE_EXTS: &[&str] = &[
 
 const STATE_FLUSH_CHUNKS: u32 = 16;
 const STATE_FLUSH_INTERVAL: Duration = Duration::from_millis(500);
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Clone)]
+pub struct FileProgress {
+    pub rel_path: String,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+    pub completed: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct IncomingDecision {
@@ -68,6 +76,8 @@ pub enum EngineEvent {
         done_files: usize,
         total_files: usize,
         bytes_per_sec: u64,
+        eta_secs: Option<u64>,
+        files: Vec<FileProgress>,
     },
     TextReceived {
         peer_name: String,
@@ -83,6 +93,107 @@ pub enum EngineEvent {
     Error {
         message: String,
     },
+}
+
+struct ProgressTracker {
+    direction: TransferDirection,
+    peer_name: String,
+    started: Instant,
+    last_emit: Instant,
+    order: Vec<u32>,
+    files: HashMap<u32, FileProgress>,
+    done_bytes: u64,
+    total_bytes: u64,
+    done_files: usize,
+}
+
+impl ProgressTracker {
+    fn new(direction: TransferDirection, peer_name: String, entries: Vec<(u32, String, u64, bool)>) -> Self {
+        let mut order = Vec::with_capacity(entries.len());
+        let mut files = HashMap::with_capacity(entries.len());
+        let mut total_bytes = 0u64;
+        let mut done_bytes = 0u64;
+        let mut done_files = 0usize;
+        for (id, rel_path, size, completed) in entries {
+            total_bytes = total_bytes.saturating_add(size);
+            let done = if completed { size } else { 0 };
+            done_bytes = done_bytes.saturating_add(done);
+            if completed {
+                done_files += 1;
+            }
+            order.push(id);
+            files.insert(
+                id,
+                FileProgress {
+                    rel_path,
+                    done_bytes: done,
+                    total_bytes: size,
+                    completed,
+                },
+            );
+        }
+        let now = Instant::now();
+        Self {
+            direction,
+            peer_name,
+            started: now,
+            last_emit: now - PROGRESS_EMIT_INTERVAL,
+            order,
+            files,
+            done_bytes,
+            total_bytes,
+            done_files,
+        }
+    }
+
+    fn record_chunk(&mut self, file_id: u32, delta_bytes: u64, completed_file: bool) -> bool {
+        let mut just_completed = false;
+        if let Some(fp) = self.files.get_mut(&file_id) {
+            fp.done_bytes = fp.done_bytes.saturating_add(delta_bytes).min(fp.total_bytes);
+            if (completed_file || fp.done_bytes >= fp.total_bytes) && !fp.completed {
+                fp.completed = true;
+                fp.done_bytes = fp.total_bytes;
+                self.done_files += 1;
+                just_completed = true;
+            }
+        }
+        self.done_bytes = self.done_bytes.saturating_add(delta_bytes).min(self.total_bytes);
+        just_completed
+    }
+
+    fn maybe_emit(&mut self, tx: &mpsc::UnboundedSender<EngineEvent>, force: bool) {
+        let now = Instant::now();
+        if !force && now.duration_since(self.last_emit) < PROGRESS_EMIT_INTERVAL {
+            return;
+        }
+        self.last_emit = now;
+        let secs = now.duration_since(self.started).as_secs_f64().max(0.001);
+        let bytes_per_sec = (self.done_bytes as f64 / secs) as u64;
+        let remaining = self.total_bytes.saturating_sub(self.done_bytes);
+        let eta_secs = if remaining == 0 {
+            Some(0)
+        } else if bytes_per_sec > 0 {
+            Some(remaining.div_ceil(bytes_per_sec))
+        } else {
+            None
+        };
+        let files: Vec<FileProgress> = self
+            .order
+            .iter()
+            .filter_map(|id| self.files.get(id).cloned())
+            .collect();
+        let _ = tx.send(EngineEvent::Progress {
+            direction: self.direction.clone(),
+            peer_name: self.peer_name.clone(),
+            done_bytes: self.done_bytes,
+            total_bytes: self.total_bytes,
+            done_files: self.done_files,
+            total_files: self.order.len(),
+            bytes_per_sec,
+            eta_secs,
+            files,
+        });
+    }
 }
 
 /// Callback interface used by UIs (Flutter) to approve incoming offers without blocking Rust.
@@ -230,6 +341,8 @@ struct ActiveSession {
     token: String,
     chunk_size: u32,
     files: HashMap<u32, Arc<Mutex<FileRecvState>>>,
+    progress: Option<Arc<Mutex<ProgressTracker>>>,
+    events: Option<mpsc::UnboundedSender<EngineEvent>>,
     done_notify: Notify,
 }
 
@@ -456,16 +569,20 @@ pub async fn send_files(id: &DeviceIdentity, opts: SendOptions) -> Result<SendSt
         files: items.len(),
         ..Default::default()
     };
+    let mut tracker_entries = Vec::with_capacity(items.len());
+    let mut remaining_chunks_per_file: HashMap<u32, usize> = HashMap::new();
 
     for (meta, path) in &items {
         let resume = resume_map.get(&meta.id);
         if resume.map(|r| r.skip).unwrap_or(false) {
+            tracker_entries.push((meta.id, meta.rel_path.clone(), meta.size, true));
             continue;
         }
         let ranges = resume
             .map(|r| r.completed_ranges.as_slice())
             .unwrap_or(&[]);
         let n = total_chunks(meta.size, chunk_size);
+        let mut file_remaining = 0usize;
         for idx in 0..n {
             if range_contains(ranges, idx) {
                 stats.skipped_chunks += 1;
@@ -473,15 +590,25 @@ pub async fn send_files(id: &DeviceIdentity, opts: SendOptions) -> Result<SendSt
             }
             let len = chunk_expected_len(meta.size, chunk_size, idx).unwrap();
             stats.bytes_raw += len as u64;
+            file_remaining += 1;
             queue.push_back((meta.id, path.clone(), idx, len));
         }
+        remaining_chunks_per_file.insert(meta.id, file_remaining);
+        tracker_entries.push((meta.id, meta.rel_path.clone(), meta.size, file_remaining == 0));
     }
 
     if !queue.is_empty() {
         let worker_count = opts.streams.max(1).min(queue.len());
-        let total_raw = stats.bytes_raw;
-        let total_files = items.len();
-        let done_bytes = Arc::new(AtomicU64::new(0));
+        let tracker = opts.events.as_ref().map(|tx| {
+            let mut t = ProgressTracker::new(
+                TransferDirection::Send,
+                opts.addr.clone(),
+                tracker_entries,
+            );
+            t.maybe_emit(tx, true);
+            Arc::new(Mutex::new(t))
+        });
+        let remaining_chunks = Arc::new(Mutex::new(remaining_chunks_per_file));
         let queue = Arc::new(Mutex::new(queue));
         let limiter = opts
             .max_bytes_per_sec
@@ -489,7 +616,6 @@ pub async fn send_files(id: &DeviceIdentity, opts: SendOptions) -> Result<SendSt
             .map(|v| Arc::new(RateLimiter::new(v)));
         let control = opts.control.clone();
         let events = opts.events.clone();
-        let peer_label = opts.addr.clone();
         let mut handles = Vec::with_capacity(worker_count);
         for _ in 0..worker_count {
             let id = id.clone();
@@ -501,8 +627,8 @@ pub async fn send_files(id: &DeviceIdentity, opts: SendOptions) -> Result<SendSt
             let limiter = limiter.clone();
             let control = control.clone();
             let events = events.clone();
-            let done_bytes = done_bytes.clone();
-            let peer_label = peer_label.clone();
+            let tracker = tracker.clone();
+            let remaining_chunks = remaining_chunks.clone();
             handles.push(tokio::spawn(async move {
                 // Pin worker connections to the exact control peer certificate fingerprint.
                 let (mut ws, _) = connect_tls(&addr, &id, Some(peer_fp)).await?;
@@ -571,18 +697,19 @@ pub async fn send_files(id: &DeviceIdentity, opts: SendOptions) -> Result<SendSt
                         }),
                     )
                     .await?;
-                    let done_now = done_bytes.fetch_add(raw_len as u64, Ordering::Relaxed) + raw_len as u64;
-                    if let Some(tx) = &events {
-                        let secs = started.elapsed().as_secs_f64().max(0.001);
-                        let _ = tx.send(EngineEvent::Progress {
-                            direction: TransferDirection::Send,
-                            peer_name: peer_label.clone(),
-                            done_bytes: done_now,
-                            total_bytes: total_raw,
-                            done_files: if done_now >= total_raw { total_files } else { 0 },
-                            total_files,
-                            bytes_per_sec: (done_now as f64 / secs) as u64,
-                        });
+                    let file_done = {
+                        let mut map = remaining_chunks.lock().await;
+                        if let Some(rem) = map.get_mut(&file_id) {
+                            *rem = rem.saturating_sub(1);
+                            *rem == 0
+                        } else {
+                            false
+                        }
+                    };
+                    if let (Some(tx), Some(tracker)) = (&events, &tracker) {
+                        let mut t = tracker.lock().await;
+                        let force = t.record_chunk(file_id, raw_len as u64, file_done);
+                        t.maybe_emit(tx, force);
                     }
                 }
                 // Wait for worker-level Done ack so receiver has finished verifying and finalizing.
@@ -820,6 +947,7 @@ async fn handle_control(
                 .with_context(|| format!("create out_dir {}", out_dir.display()))?;
             let mut resume_out = Vec::with_capacity(offer.files.len());
             let mut file_states = HashMap::new();
+            let mut recv_tracker_entries = Vec::with_capacity(offer.files.len());
 
             for meta in offer.files {
                 let rel = sanitize_rel_path(&meta.rel_path)
@@ -833,6 +961,7 @@ async fn handle_control(
                 if final_path.exists() {
                     match policy {
                         ConflictPolicy::Skip => {
+                            recv_tracker_entries.push((meta.id, meta.rel_path.clone(), meta.size, true));
                             resume_out.push(FileResume {
                                 id: meta.id,
                                 completed_ranges: Vec::new(),
@@ -859,6 +988,7 @@ async fn handle_control(
                         .await?;
                     drop(f);
                     apply_mtime(&final_path, meta.mtime_secs);
+                    recv_tracker_entries.push((meta.id, meta.rel_path.clone(), meta.size, true));
                     resume_out.push(FileResume {
                         id: meta.id,
                         completed_ranges: Vec::new(),
@@ -909,6 +1039,7 @@ async fn handle_control(
                 };
                 if already_done {
                     finalize_file(&mut state).await?;
+                    recv_tracker_entries.push((meta.id, meta.rel_path.clone(), meta.size, true));
                     resume_out.push(FileResume {
                         id: meta.id,
                         completed_ranges: ranges,
@@ -916,6 +1047,7 @@ async fn handle_control(
                     });
                     continue;
                 }
+                recv_tracker_entries.push((meta.id, meta.rel_path.clone(), meta.size, false));
                 resume_out.push(FileResume {
                     id: meta.id,
                     completed_ranges: ranges,
@@ -924,12 +1056,24 @@ async fn handle_control(
                 file_states.insert(meta.id, Arc::new(Mutex::new(state)));
             }
 
+            let progress = opts.events.as_ref().map(|tx| {
+                let mut t = ProgressTracker::new(
+                    TransferDirection::Receive,
+                    peer_name.clone(),
+                    recv_tracker_entries,
+                );
+                t.maybe_emit(tx, true);
+                Arc::new(Mutex::new(t))
+            });
+
             let token = random_token_hex()?;
             let session = Arc::new(ActiveSession {
                 peer_fp,
                 token: token.clone(),
                 chunk_size: offer.chunk_size,
                 files: file_states,
+                progress,
+                events: opts.events.clone(),
                 done_notify: Notify::new(),
             });
             sessions.lock().await.insert(token.clone(), session.clone());
@@ -991,6 +1135,13 @@ async fn handle_control(
 
             sessions.lock().await.remove(&token);
             session.done_notify.notify_waiters();
+            if let Err(ref e) = res
+                && let Some(tx) = &opts.events
+            {
+                let _ = tx.send(EngineEvent::Error {
+                    message: format!("Receive failed: {e:#}"),
+                });
+            }
             res
         }
         other => bail!("unexpected initial frame: {other:?}"),
@@ -1069,12 +1220,22 @@ async fn handle_worker(
         st.completed.insert(chunk.chunk_idx);
         st.dirty_chunks += 1;
 
-        if st.completed.len() as u32 == st.total_chunks {
+        let file_finalized = if st.completed.len() as u32 == st.total_chunks {
             finalize_file(&mut st).await?;
-        } else if st.dirty_chunks >= STATE_FLUSH_CHUNKS
-            || st.last_persist.elapsed() >= STATE_FLUSH_INTERVAL
-        {
-            persist_state(&mut st, session.chunk_size).await?;
+            true
+        } else {
+            if st.dirty_chunks >= STATE_FLUSH_CHUNKS
+                || st.last_persist.elapsed() >= STATE_FLUSH_INTERVAL
+            {
+                persist_state(&mut st, session.chunk_size).await?;
+            }
+            false
+        };
+        drop(st);
+        if let (Some(tx), Some(tracker)) = (&session.events, &session.progress) {
+            let mut t = tracker.lock().await;
+            let force = t.record_chunk(chunk.file_id, chunk.raw_len as u64, file_finalized);
+            t.maybe_emit(tx, force);
         }
     }
 }
@@ -1201,6 +1362,8 @@ mod tests {
         let cli_id = generate_identity("cli").unwrap();
         let srv_fp = srv_id.fingerprint;
 
+        let (srv_evt_tx, mut srv_evt_rx) = mpsc::unbounded_channel();
+        let (cli_evt_tx, mut cli_evt_rx) = mpsc::unbounded_channel();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let srv = tokio::spawn(serve_on_listener(
@@ -1214,7 +1377,7 @@ mod tests {
                 accept_all: true,
                 trust_store: None,
                 approve: None,
-                events: None,
+                events: Some(srv_evt_tx),
             },
             listener,
         ));
@@ -1233,13 +1396,40 @@ mod tests {
                 pinned_fp: Some(srv_fp),
                 max_bytes_per_sec: None,
                 control: None,
-                events: None,
+                events: Some(cli_evt_tx),
             },
         )
         .await
         .unwrap();
 
         assert_eq!(stats.files, 3);
+        let mut saw_send_progress = false;
+        while let Ok(ev) = cli_evt_rx.try_recv() {
+            if let EngineEvent::Progress {
+                direction: TransferDirection::Send,
+                files,
+                ..
+            } = ev
+            {
+                assert_eq!(files.len(), 3);
+                saw_send_progress = true;
+            }
+        }
+        assert!(saw_send_progress, "expected sender progress events");
+
+        let mut saw_recv_progress = false;
+        while let Ok(ev) = srv_evt_rx.try_recv() {
+            if let EngineEvent::Progress {
+                direction: TransferDirection::Receive,
+                files,
+                ..
+            } = ev
+            {
+                assert_eq!(files.len(), 3);
+                saw_recv_progress = true;
+            }
+        }
+        assert!(saw_recv_progress, "expected receiver progress events");
         assert!(stats.bytes_sent < stats.bytes_raw, "expected zstd savings on text");
         assert_eq!(std::fs::read(out.join("src/empty.txt")).unwrap(), b"");
         assert_eq!(std::fs::read(out.join("src/notes.txt")).unwrap(), text_data.as_bytes());

@@ -48,6 +48,14 @@ pub struct IncomingOfferView {
 }
 
 #[derive(Debug, Clone)]
+pub struct FileProgressView {
+    pub rel_path: String,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+    pub completed: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct ProgressView {
     pub direction: String,
     pub peer_name: String,
@@ -56,7 +64,9 @@ pub struct ProgressView {
     pub done_files: u32,
     pub total_files: u32,
     pub bytes_per_sec: u64,
+    pub eta_secs: Option<u64>,
     pub paused: bool,
+    pub files: Vec<FileProgressView>,
 }
 
 #[derive(Debug, Clone)]
@@ -267,6 +277,8 @@ pub fn init_engine(
                     done_files,
                     total_files,
                     bytes_per_sec,
+                    eta_secs,
+                    files,
                 } => {
                     let paused = st.progress.as_ref().map(|p| p.paused).unwrap_or(false);
                     st.progress = Some(ProgressView {
@@ -280,7 +292,17 @@ pub fn init_engine(
                         done_files: done_files as u32,
                         total_files: total_files as u32,
                         bytes_per_sec,
+                        eta_secs,
                         paused,
+                        files: files
+                            .into_iter()
+                            .map(|f| FileProgressView {
+                                rel_path: f.rel_path,
+                                done_bytes: f.done_bytes,
+                                total_bytes: f.total_bytes,
+                                completed: f.completed,
+                            })
+                            .collect(),
                     });
                 }
                 EngineEvent::TextReceived {
@@ -481,6 +503,8 @@ pub fn send_paths(target: String, paths: Vec<String>, pin_fp: Option<String>) ->
                     done_files,
                     total_files,
                     bytes_per_sec,
+                    eta_secs,
+                    files,
                 } => {
                     let paused = st.progress.as_ref().map(|p| p.paused).unwrap_or(false);
                     st.progress = Some(ProgressView {
@@ -494,7 +518,17 @@ pub fn send_paths(target: String, paths: Vec<String>, pin_fp: Option<String>) ->
                         done_files: done_files as u32,
                         total_files: total_files as u32,
                         bytes_per_sec,
+                        eta_secs,
                         paused,
+                        files: files
+                            .into_iter()
+                            .map(|f| FileProgressView {
+                                rel_path: f.rel_path,
+                                done_bytes: f.done_bytes,
+                                total_bytes: f.total_bytes,
+                                completed: f.completed,
+                            })
+                            .collect(),
                     });
                 }
                 EngineEvent::Completed {

@@ -551,6 +551,22 @@ impl SseDecode for crate::api::EngineSnapshot {
     }
 }
 
+impl SseDecode for crate::api::FileProgressView {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_relPath = <String>::sse_decode(deserializer);
+        let mut var_doneBytes = <u64>::sse_decode(deserializer);
+        let mut var_totalBytes = <u64>::sse_decode(deserializer);
+        let mut var_completed = <bool>::sse_decode(deserializer);
+        return crate::api::FileProgressView {
+            rel_path: var_relPath,
+            done_bytes: var_doneBytes,
+            total_bytes: var_totalBytes,
+            completed: var_completed,
+        };
+    }
+}
+
 impl SseDecode for crate::api::IncomingOfferView {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -578,6 +594,18 @@ impl SseDecode for Vec<String> {
         let mut ans_ = Vec::with_capacity(len_ as usize);
         for idx_ in 0..len_ {
             ans_.push(<String>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<crate::api::FileProgressView> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::api::FileProgressView>::sse_decode(deserializer));
         }
         return ans_;
     }
@@ -665,6 +693,17 @@ impl SseDecode for Option<crate::api::ProgressView> {
     }
 }
 
+impl SseDecode for Option<u64> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<u64>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
 impl SseDecode for crate::api::PairTarget {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -711,7 +750,9 @@ impl SseDecode for crate::api::ProgressView {
         let mut var_doneFiles = <u32>::sse_decode(deserializer);
         let mut var_totalFiles = <u32>::sse_decode(deserializer);
         let mut var_bytesPerSec = <u64>::sse_decode(deserializer);
+        let mut var_etaSecs = <Option<u64>>::sse_decode(deserializer);
         let mut var_paused = <bool>::sse_decode(deserializer);
+        let mut var_files = <Vec<crate::api::FileProgressView>>::sse_decode(deserializer);
         return crate::api::ProgressView {
             direction: var_direction,
             peer_name: var_peerName,
@@ -720,7 +761,9 @@ impl SseDecode for crate::api::ProgressView {
             done_files: var_doneFiles,
             total_files: var_totalFiles,
             bytes_per_sec: var_bytesPerSec,
+            eta_secs: var_etaSecs,
             paused: var_paused,
+            files: var_files,
         };
     }
 }
@@ -878,6 +921,26 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::EngineSnapshot> for crate::ap
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::FileProgressView {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.rel_path.into_into_dart().into_dart(),
+            self.done_bytes.into_into_dart().into_dart(),
+            self.total_bytes.into_into_dart().into_dart(),
+            self.completed.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::api::FileProgressView {}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::FileProgressView>
+    for crate::api::FileProgressView
+{
+    fn into_into_dart(self) -> crate::api::FileProgressView {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::IncomingOfferView {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -948,7 +1011,9 @@ impl flutter_rust_bridge::IntoDart for crate::api::ProgressView {
             self.done_files.into_into_dart().into_dart(),
             self.total_files.into_into_dart().into_dart(),
             self.bytes_per_sec.into_into_dart().into_dart(),
+            self.eta_secs.into_into_dart().into_dart(),
             self.paused.into_into_dart().into_dart(),
+            self.files.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -1057,6 +1122,16 @@ impl SseEncode for crate::api::EngineSnapshot {
     }
 }
 
+impl SseEncode for crate::api::FileProgressView {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.rel_path, serializer);
+        <u64>::sse_encode(self.done_bytes, serializer);
+        <u64>::sse_encode(self.total_bytes, serializer);
+        <bool>::sse_encode(self.completed, serializer);
+    }
+}
+
 impl SseEncode for crate::api::IncomingOfferView {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -1075,6 +1150,16 @@ impl SseEncode for Vec<String> {
         <i32>::sse_encode(self.len() as _, serializer);
         for item in self {
             <String>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::api::FileProgressView> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::FileProgressView>::sse_encode(item, serializer);
         }
     }
 }
@@ -1149,6 +1234,16 @@ impl SseEncode for Option<crate::api::ProgressView> {
     }
 }
 
+impl SseEncode for Option<u64> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <u64>::sse_encode(value, serializer);
+        }
+    }
+}
+
 impl SseEncode for crate::api::PairTarget {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -1181,7 +1276,9 @@ impl SseEncode for crate::api::ProgressView {
         <u32>::sse_encode(self.done_files, serializer);
         <u32>::sse_encode(self.total_files, serializer);
         <u64>::sse_encode(self.bytes_per_sec, serializer);
+        <Option<u64>>::sse_encode(self.eta_secs, serializer);
         <bool>::sse_encode(self.paused, serializer);
+        <Vec<crate::api::FileProgressView>>::sse_encode(self.files, serializer);
     }
 }
 

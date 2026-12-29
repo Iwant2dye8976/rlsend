@@ -11,6 +11,8 @@ import 'package:qr_flutter/qr_flutter.dart';
 
 import 'src/rust/api.dart' as api;
 import 'src/rust/frb_generated.dart';
+import 'src/ui/theme.dart';
+import 'src/ui/transfer_progress_panel.dart';
 
 const int _defaultPort = 41234;
 const String _androidPublicDownloads = '/storage/emulated/0/Download/rlsend';
@@ -44,15 +46,8 @@ class RlsendApp extends StatelessWidget {
     return MaterialApp(
       title: 'rlsend',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        colorSchemeSeed: Colors.teal,
-        useMaterial3: true,
-      ),
-      darkTheme: ThemeData(
-        colorSchemeSeed: Colors.teal,
-        brightness: Brightness.dark,
-        useMaterial3: true,
-      ),
+      theme: buildRlsendTheme(Brightness.light),
+      darkTheme: buildRlsendTheme(Brightness.dark),
       home: HomePage(bootError: bootError),
     );
   }
@@ -75,6 +70,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   bool _hasAllFilesAccess = true;
 
   final List<String> _selectedPaths = [];
+  final Set<String> _selectedFolders = {};
   final _targetCtrl = TextEditingController();
   final _textCtrl = TextEditingController();
   final _nameCtrl = TextEditingController();
@@ -150,7 +146,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       );
       _applySnapshot(snap);
       _poll = Timer.periodic(
-        const Duration(milliseconds: 300),
+        const Duration(milliseconds: 250),
         (_) => _refresh(),
       );
     } catch (e) {
@@ -198,6 +194,24 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
 
+  bool _isFolderPath(String path) {
+    if (_selectedFolders.contains(path)) return true;
+    try {
+      return FileSystemEntity.isDirectorySync(path);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  String _basename(String path) {
+    final normalized = path.replaceAll('\\', '/');
+    final trimmed = normalized.endsWith('/') && normalized.length > 1
+        ? normalized.substring(0, normalized.length - 1)
+        : normalized;
+    final idx = trimmed.lastIndexOf('/');
+    return idx >= 0 ? trimmed.substring(idx + 1) : trimmed;
+  }
+
   Future<void> _pickFiles() async {
     final files = await FilePicker.pickFiles();
     if (files.isEmpty) return;
@@ -215,7 +229,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (uri == null) return;
     final dir = uri.isScheme('file') ? uri.toFilePath() : uri.toString();
     setState(() {
-      if (!_selectedPaths.contains(dir)) _selectedPaths.add(dir);
+      if (!_selectedPaths.contains(dir)) {
+        _selectedPaths.add(dir);
+        _selectedFolders.add(dir);
+      }
     });
   }
 
@@ -264,7 +281,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           autofocus: true,
           decoration: const InputDecoration(
             hintText: 'Paste text or clipboard content...',
-            border: OutlineInputBorder(),
           ),
         ),
         actions: [
@@ -307,24 +323,42 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
-  String _fmtBytes(num b) {
-    if (b >= 1 << 30) return '${(b / (1 << 30)).toStringAsFixed(2)} GiB';
-    if (b >= 1 << 20) return '${(b / (1 << 20)).toStringAsFixed(2)} MiB';
-    if (b >= 1 << 10) return '${(b / (1 << 10)).toStringAsFixed(1)} KiB';
-    return '${b.toInt()} B';
+  Widget _wrapContent(List<Widget> children) {
+    return Align(
+      alignment: Alignment.topCenter,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 840),
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(20, 20, 20, 28),
+          children: children,
+        ),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
+    final brightness = Theme.of(context).brightness;
     final wide = MediaQuery.sizeOf(context).width >= 720;
     final snap = _snap;
     final offerBadge = snap?.incomingOffers.length ?? 0;
+    final activeReceive = snap?.progress?.direction == 'receive';
+    final activeSend = snap?.progress?.direction == 'send';
 
     final body = _error != null
         ? Center(
             child: Padding(
               padding: const EdgeInsets.all(24),
-              child: SelectableText(_error!),
+              child: Card(
+                color: RlsendColors.softTint(
+                  RlsendColors.destructive,
+                  brightness,
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.all(20),
+                  child: SelectableText(_error!),
+                ),
+              ),
             ),
           )
         : snap == null || !snap.ready
@@ -336,35 +370,91 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               };
 
     final destinations = [
-      const NavigationDestination(
-        icon: Icon(Icons.upload_file),
+      NavigationDestination(
+        icon: Badge(
+          isLabelVisible: activeSend,
+          backgroundColor: RlsendColors.primary,
+          child: const Icon(Icons.upload_file_rounded),
+        ),
         label: 'Send',
       ),
       NavigationDestination(
         icon: Badge(
-          isLabelVisible: offerBadge > 0,
-          label: Text('$offerBadge'),
-          child: const Icon(Icons.download),
+          isLabelVisible: offerBadge > 0 || activeReceive,
+          backgroundColor:
+              offerBadge > 0 ? RlsendColors.amber : RlsendColors.primary,
+          label: offerBadge > 0 ? Text('$offerBadge') : null,
+          child: const Icon(Icons.download_rounded),
         ),
         label: 'Receive',
       ),
       const NavigationDestination(
-        icon: Icon(Icons.settings),
+        icon: Icon(Icons.settings_rounded),
         label: 'Settings',
       ),
     ];
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('rlsend'),
+        title: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 30,
+              height: 30,
+              decoration: BoxDecoration(
+                color: RlsendColors.primary,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: const Icon(
+                Icons.swap_horiz_rounded,
+                color: Colors.white,
+                size: 18,
+              ),
+            ),
+            const SizedBox(width: 10),
+            const Text(
+              'rlsend',
+              style: TextStyle(fontWeight: FontWeight.w700, letterSpacing: -0.3),
+            ),
+          ],
+        ),
         actions: [
           if (snap != null && snap.ready)
             Padding(
               padding: const EdgeInsets.only(right: 16),
               child: Center(
-                child: Text(
-                  '${snap.settings.deviceName} · :${snap.port}',
-                  style: Theme.of(context).textTheme.bodySmall,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: RlsendColors.muted(brightness),
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(color: RlsendColors.border(brightness)),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: 7,
+                        height: 7,
+                        decoration: const BoxDecoration(
+                          color: RlsendColors.success,
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        '${snap.settings.deviceName} · :${snap.port}',
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                              fontWeight: FontWeight.w600,
+                              color: RlsendColors.fg(brightness),
+                            ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -372,76 +462,948 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       ),
       body: Row(
         children: [
-          if (wide)
+          if (wide) ...[
             NavigationRail(
               selectedIndex: _tab,
               onDestinationSelected: (i) => setState(() => _tab = i),
               labelType: NavigationRailLabelType.all,
               destinations: [
-                const NavigationRailDestination(
-                  icon: Icon(Icons.upload_file),
-                  label: Text('Send'),
+                NavigationRailDestination(
+                  icon: Badge(
+                    isLabelVisible: activeSend,
+                    backgroundColor: RlsendColors.primary,
+                    child: const Icon(Icons.upload_file_rounded),
+                  ),
+                  label: const Text('Send'),
                 ),
                 NavigationRailDestination(
                   icon: Badge(
-                    isLabelVisible: offerBadge > 0,
-                    label: Text('$offerBadge'),
-                    child: const Icon(Icons.download),
+                    isLabelVisible: offerBadge > 0 || activeReceive,
+                    backgroundColor: offerBadge > 0
+                        ? RlsendColors.amber
+                        : RlsendColors.primary,
+                    label: offerBadge > 0 ? Text('$offerBadge') : null,
+                    child: const Icon(Icons.download_rounded),
                   ),
                   label: const Text('Receive'),
                 ),
                 const NavigationRailDestination(
-                  icon: Icon(Icons.settings),
+                  icon: Icon(Icons.settings_rounded),
                   label: Text('Settings'),
                 ),
               ],
             ),
+            VerticalDivider(
+              width: 1,
+              thickness: 1,
+              color: RlsendColors.border(brightness),
+            ),
+          ],
           Expanded(child: body),
         ],
       ),
       bottomNavigationBar: wide
           ? null
-          : NavigationBar(
-              selectedIndex: _tab,
-              onDestinationSelected: (i) => setState(() => _tab = i),
-              destinations: destinations,
+          : DecoratedBox(
+              decoration: BoxDecoration(
+                border: Border(
+                  top: BorderSide(color: RlsendColors.border(brightness)),
+                ),
+              ),
+              child: NavigationBar(
+                selectedIndex: _tab,
+                onDestinationSelected: (i) => setState(() => _tab = i),
+                destinations: destinations,
+              ),
             ),
     );
   }
 
-  Widget _buildProgressCard(api.ProgressView p) {
-    final total = p.totalBytes.toDouble();
-    final done = p.doneBytes.toDouble();
-    final frac = total > 0 ? (done / total).clamp(0.0, 1.0) : 0.0;
+  Widget _buildActiveBanner({
+    required api.ProgressView progress,
+    required VoidCallback onOpen,
+  }) {
+    final brightness = Theme.of(context).brightness;
+    final isSend = progress.direction == 'send';
+    final total = progress.totalBytes.toDouble();
+    final done = progress.doneBytes.toDouble();
+    final pct = total > 0 ? ((done / total).clamp(0.0, 1.0) * 100).round() : 0;
+    final eta = formatEta(
+      progress.etaSecs?.toInt(),
+      paused: progress.paused,
+      completed: progress.totalFiles > 0 &&
+          progress.doneFiles >= progress.totalFiles,
+    );
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 14),
+      child: InkWell(
+        onTap: onOpen,
+        borderRadius: BorderRadius.circular(12),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          decoration: BoxDecoration(
+            color: RlsendColors.softTint(RlsendColors.primary, brightness),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: RlsendColors.primary.withValues(alpha: 0.3),
+            ),
+          ),
+          child: Row(
+            children: [
+              Icon(
+                isSend ? Icons.north_east_rounded : Icons.south_west_rounded,
+                size: 18,
+                color: RlsendColors.primary,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  '${isSend ? 'Sending' : 'Receiving'} · $pct% · $eta',
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: RlsendColors.primary,
+                  ),
+                ),
+              ),
+              Text(
+                'View',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: RlsendColors.fg(brightness),
+                ),
+              ),
+              const SizedBox(width: 4),
+              Icon(
+                Icons.chevron_right_rounded,
+                size: 18,
+                color: RlsendColors.fg(brightness),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildStatusBanner(String text, {bool isError = false}) {
+    final brightness = Theme.of(context).brightness;
+    final color = isError ? RlsendColors.destructive : RlsendColors.primary;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 14),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+        decoration: BoxDecoration(
+          color: isError
+              ? RlsendColors.softTint(color, brightness)
+              : RlsendColors.muted(brightness),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: isError
+                ? color.withValues(alpha: 0.35)
+                : RlsendColors.border(brightness),
+          ),
+        ),
+        child: Row(
+          children: [
+            Icon(
+              isError ? Icons.error_outline_rounded : Icons.info_outline_rounded,
+              size: 18,
+              color: isError ? color : RlsendColors.mutedFg(brightness),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                text,
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: isError
+                          ? RlsendColors.destructive
+                          : RlsendColors.mutedFg(brightness),
+                    ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSectionHeader(String title, {Widget? trailing}) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(title, style: Theme.of(context).textTheme.titleMedium),
+          ),
+          ?trailing,
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSendTab(api.EngineSnapshot snap) {
+    final brightness = Theme.of(context).brightness;
+    final progress = snap.progress;
+    final showSendProgress = progress != null && progress.direction == 'send';
+    final showReceiveBanner =
+        progress != null && progress.direction == 'receive';
+
+    return _wrapContent([
+      if (showSendProgress) ...[
+        TransferProgressPanel(
+          progress: progress,
+          onTogglePause: () => api.setPaused(paused: !progress.paused),
+          onCancel: () => api.cancelTransfer(),
+        ),
+        const SizedBox(height: 16),
+      ],
+      if (showReceiveBanner)
+        _buildActiveBanner(
+          progress: progress,
+          onOpen: () => setState(() => _tab = 1),
+        ),
+      if (snap.lastError != null)
+        _buildStatusBanner(snap.lastError!, isError: true),
+      if (snap.lastStatus != null) _buildStatusBanner(snap.lastStatus!),
+
+      // Drop Zone Card
+      DropTarget(
+        onDragEntered: (_) => setState(() => _dragging = true),
+        onDragExited: (_) => setState(() => _dragging = false),
+        onDragDone: (details) {
+          setState(() {
+            _dragging = false;
+            for (final f in details.files) {
+              if (!_selectedPaths.contains(f.path)) {
+                _selectedPaths.add(f.path);
+              }
+            }
+          });
+        },
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 160),
+          padding: const EdgeInsets.all(24),
+          decoration: BoxDecoration(
+            color: _dragging
+                ? RlsendColors.softTint(RlsendColors.primary, brightness)
+                : RlsendColors.surface(brightness),
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(
+              color: _dragging
+                  ? RlsendColors.primary
+                  : RlsendColors.border(brightness),
+              width: _dragging ? 2 : 1.25,
+            ),
+          ),
+          child: Column(
+            children: [
+              Container(
+                width: 52,
+                height: 52,
+                decoration: BoxDecoration(
+                  color: RlsendColors.softTint(
+                    RlsendColors.primary,
+                    brightness,
+                  ),
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                child: const Icon(
+                  Icons.drive_folder_upload_rounded,
+                  size: 28,
+                  color: RlsendColors.primary,
+                ),
+              ),
+              const SizedBox(height: 12),
+              Text(
+                _dragging
+                    ? 'Release to add items'
+                    : 'Drop files, folders, or archives here',
+                style: Theme.of(context).textTheme.titleMedium,
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 4),
+              Text(
+                'Each file and folder tracks its own progress with ETA',
+                style: Theme.of(context).textTheme.bodySmall,
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 16),
+              Wrap(
+                spacing: 10,
+                runSpacing: 10,
+                alignment: WrapAlignment.center,
+                children: [
+                  FilledButton.icon(
+                    onPressed: _pickFiles,
+                    icon: const Icon(Icons.insert_drive_file_rounded, size: 18),
+                    label: const Text('Pick files'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: _pickFolder,
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: RlsendColors.primary,
+                      side: BorderSide(
+                        color: RlsendColors.primary.withValues(alpha: 0.45),
+                      ),
+                    ),
+                    icon: const Icon(Icons.folder_rounded, size: 18),
+                    label: const Text('Pick folder'),
+                  ),
+                  if (_selectedPaths.isNotEmpty)
+                    TextButton.icon(
+                      onPressed: () => setState(() {
+                        _selectedPaths.clear();
+                        _selectedFolders.clear();
+                      }),
+                      style: TextButton.styleFrom(
+                        foregroundColor: RlsendColors.destructive,
+                      ),
+                      icon: const Icon(Icons.delete_sweep_rounded, size: 18),
+                      label: const Text('Clear all'),
+                    ),
+                ],
+              ),
+              if (_selectedPaths.isNotEmpty) ...[
+                const SizedBox(height: 18),
+                const Divider(),
+                const SizedBox(height: 12),
+                for (int i = 0; i < _selectedPaths.length; i++) ...[
+                  if (i > 0) const SizedBox(height: 6),
+                  _buildSelectedPathRow(_selectedPaths[i], brightness),
+                ],
+              ],
+            ],
+          ),
+        ),
+      ),
+      const SizedBox(height: 24),
+
+      // Nearby devices
+      _buildSectionHeader(
+        snap.peers.isEmpty
+            ? 'Nearby devices'
+            : 'Nearby devices (${snap.peers.length})',
+        trailing: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+          decoration: BoxDecoration(
+            color: RlsendColors.muted(brightness),
+            borderRadius: BorderRadius.circular(999),
+          ),
+          child: Text(
+            snap.peers.isEmpty ? 'Scanning...' : 'LAN Ready',
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                ),
+          ),
+        ),
+      ),
+      if (snap.peers.isEmpty)
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: Row(
+              children: [
+                const SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: CircularProgressIndicator(strokeWidth: 2.2),
+                ),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Text(
+                    'Searching LAN via mDNS & UDP broadcast. Use manual address or pairing URI below if needed.',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        )
+      else
+        for (int i = 0; i < snap.peers.length; i++) ...[
+          if (i > 0) const SizedBox(height: 8),
+          _buildPeerCard(snap.peers[i], brightness),
+        ],
+      const SizedBox(height: 24),
+
+      // Manual target
+      _buildSectionHeader('Manual address or pairing URI'),
+      Card(
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _targetCtrl,
+                  decoration: const InputDecoration(
+                    hintText: '192.168.1.10:41234 or rlsend://pair?...',
+                    prefixIcon: Icon(Icons.link_rounded, size: 20),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              IconButton.outlined(
+                tooltip: 'Send text',
+                style: IconButton.styleFrom(
+                  minimumSize: const Size(44, 44),
+                  side: BorderSide(color: RlsendColors.border(brightness)),
+                ),
+                icon: const Icon(Icons.text_snippet_rounded, size: 20),
+                onPressed: () => _sendTextDialog(_targetCtrl.text.trim()),
+              ),
+              const SizedBox(width: 8),
+              FilledButton.icon(
+                onPressed: () => _sendTo(_targetCtrl.text.trim()),
+                icon: const Icon(Icons.send_rounded, size: 18),
+                label: const Text('Send'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    ]);
+  }
+
+  Widget _buildSelectedPathRow(String path, Brightness brightness) {
+    final isFolder = _isFolderPath(path);
+    final accent = isFolder ? RlsendColors.primary : RlsendColors.amber;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: RlsendColors.muted(brightness),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: RlsendColors.border(brightness)),
+      ),
+      child: Row(
+        children: [
+          Container(
+            width: 30,
+            height: 30,
+            decoration: BoxDecoration(
+              color: RlsendColors.softTint(accent, brightness),
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Icon(
+              isFolder ? Icons.folder_rounded : Icons.insert_drive_file_rounded,
+              color: accent,
+              size: 16,
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  _basename(path),
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                  overflow: TextOverflow.ellipsis,
+                ),
+                Text(
+                  path,
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        fontSize: 11.5,
+                      ),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ],
+            ),
+          ),
+          IconButton(
+            tooltip: 'Remove item',
+            icon: const Icon(Icons.close_rounded, size: 18),
+            onPressed: () => setState(() {
+              _selectedPaths.remove(path);
+              _selectedFolders.remove(path);
+            }),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPeerCard(api.PeerView p, Brightness brightness) {
+    final accent = p.trusted ? RlsendColors.success : RlsendColors.primary;
     return Card(
-      color: Theme.of(context).colorScheme.primaryContainer,
       child: Padding(
-        padding: const EdgeInsets.all(14),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+        child: Row(
+          children: [
+            Container(
+              width: 40,
+              height: 40,
+              decoration: BoxDecoration(
+                color: RlsendColors.softTint(accent, brightness),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Icon(
+                p.trusted ? Icons.verified_user_rounded : Icons.devices_rounded,
+                color: accent,
+                size: 20,
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Flexible(
+                        child: Text(
+                          p.name,
+                          style: Theme.of(context).textTheme.titleSmall,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      if (p.trusted) ...[
+                        const SizedBox(width: 6),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: RlsendColors.softTint(
+                              RlsendColors.success,
+                              brightness,
+                            ),
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: const Text(
+                            'Trusted',
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w700,
+                              color: RlsendColors.success,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    '${p.ip}:${p.port} · ${p.source} · ${p.fingerprint.substring(0, 12)}',
+                    style: Theme.of(context).textTheme.bodySmall,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 10),
+            IconButton.outlined(
+              tooltip: 'Send text',
+              style: IconButton.styleFrom(
+                minimumSize: const Size(42, 42),
+                side: BorderSide(color: RlsendColors.border(brightness)),
+              ),
+              icon: const Icon(Icons.text_snippet_rounded, size: 18),
+              onPressed: () => _sendTextDialog(
+                '${p.ip}:${p.port}',
+                pinFp: p.fingerprint,
+              ),
+            ),
+            const SizedBox(width: 8),
+            FilledButton.icon(
+              onPressed: () => _sendTo(
+                '${p.ip}:${p.port}',
+                pinFp: p.fingerprint,
+              ),
+              icon: const Icon(Icons.send_rounded, size: 16),
+              label: const Text('Send'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildReceiveTab(api.EngineSnapshot snap) {
+    final brightness = Theme.of(context).brightness;
+    final progress = snap.progress;
+    final showReceiveProgress =
+        progress != null && progress.direction == 'receive';
+    final showSendBanner = progress != null && progress.direction == 'send';
+
+    return _wrapContent([
+      if (Platform.isAndroid && !_hasAllFilesAccess) ...[
+        Card(
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+            side: BorderSide(
+              color: RlsendColors.amber.withValues(alpha: 0.45),
+            ),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Saving to app-private folder',
+                  style: Theme.of(context).textTheme.titleSmall,
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Grant "All files access" so received files appear directly in your public Download/rlsend folder.',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                const SizedBox(height: 12),
+                FilledButton.icon(
+                  onPressed: () =>
+                      _storageChannel.invokeMethod('requestAllFilesAccess'),
+                  icon: const Icon(Icons.folder_shared_rounded, size: 18),
+                  label: const Text('Save to public Downloads'),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 14),
+      ],
+
+      // Receiver progress panel (overall + per-file/folder + ETA)
+      if (showReceiveProgress) ...[
+        TransferProgressPanel(
+          progress: progress,
+          onTogglePause: () => api.setPaused(paused: !progress.paused),
+          onCancel: () => api.cancelTransfer(),
+        ),
+        const SizedBox(height: 16),
+      ],
+      if (showSendBanner)
+        _buildActiveBanner(
+          progress: progress,
+          onOpen: () => setState(() => _tab = 0),
+        ),
+
+      if (snap.lastError != null)
+        _buildStatusBanner(snap.lastError!, isError: true),
+      if (snap.lastStatus != null) _buildStatusBanner(snap.lastStatus!),
+
+      // Save location
+      Card(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          child: Row(
+            children: [
+              Container(
+                width: 38,
+                height: 38,
+                decoration: BoxDecoration(
+                  color: RlsendColors.softTint(
+                    RlsendColors.primary,
+                    brightness,
+                  ),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: const Icon(
+                  Icons.folder_rounded,
+                  color: RlsendColors.primary,
+                  size: 20,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Save location',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
+                    ),
+                    SelectableText(
+                      snap.settings.outDir,
+                      style: Theme.of(context).textTheme.bodyMedium,
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+      const SizedBox(height: 16),
+
+      // Incoming requests
+      if (snap.incomingOffers.isNotEmpty) ...[
+        _buildSectionHeader('Incoming requests (${snap.incomingOffers.length})'),
+        for (int i = 0; i < snap.incomingOffers.length; i++) ...[
+          if (i > 0) const SizedBox(height: 10),
+          _buildOfferCard(snap.incomingOffers[i], brightness),
+        ],
+        const SizedBox(height: 20),
+      ],
+
+      // Pair card
+      Card(
+        child: Padding(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            children: [
+              Text(
+                'Pair this device',
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+              const SizedBox(height: 4),
+              Text(
+                'Scan or copy the pairing URI to connect directly',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              const SizedBox(height: 16),
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: RlsendColors.lightBorder),
+                ),
+                child: QrImageView(
+                  data: snap.pairingUri,
+                  size: 176,
+                ),
+              ),
+              const SizedBox(height: 14),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
+                ),
+                decoration: BoxDecoration(
+                  color: RlsendColors.muted(brightness),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: RlsendColors.border(brightness)),
+                ),
+                child: SelectableText(
+                  snap.pairingUri,
+                  textAlign: TextAlign.center,
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ),
+              const SizedBox(height: 12),
+              OutlinedButton.icon(
+                onPressed: () {
+                  Clipboard.setData(ClipboardData(text: snap.pairingUri));
+                  _snack('Pairing URI copied');
+                },
+                icon: const Icon(Icons.copy_rounded, size: 18),
+                label: const Text('Copy pairing URI'),
+              ),
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                alignment: WrapAlignment.center,
+                children: [
+                  _InfoChip(
+                    label:
+                        'LAN: ${snap.lanIps.isEmpty ? 'none' : snap.lanIps.join(', ')}',
+                  ),
+                  _InfoChip(
+                    label: 'SHA-256: ${snap.fingerprint.substring(0, 16)}…',
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+      const SizedBox(height: 24),
+
+      // Received texts
+      _buildSectionHeader('Received text snippets'),
+      if (snap.texts.isEmpty)
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(18),
+            child: Text(
+              'No text snippets received yet.',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ),
+        )
+      else
+        for (int i = 0; i < snap.texts.length; i++) ...[
+          if (i > 0) const SizedBox(height: 8),
+          Card(
+            child: ListTile(
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 16,
+                vertical: 6,
+              ),
+              title: SelectableText(snap.texts[i].text),
+              subtitle: Text('From ${snap.texts[i].peerName}'),
+              trailing: IconButton.outlined(
+                tooltip: 'Copy text',
+                icon: const Icon(Icons.copy_rounded, size: 18),
+                onPressed: () {
+                  Clipboard.setData(ClipboardData(text: snap.texts[i].text));
+                  _snack('Copied to clipboard');
+                },
+              ),
+            ),
+          ),
+        ],
+      const SizedBox(height: 24),
+
+      // Trusted devices
+      _buildSectionHeader('Trusted devices'),
+      if (snap.trustedPeers.isEmpty)
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(18),
+            child: Text(
+              'No trusted devices yet.',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ),
+        )
+      else
+        for (int i = 0; i < snap.trustedPeers.length; i++) ...[
+          if (i > 0) const SizedBox(height: 8),
+          Card(
+            child: ListTile(
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 16,
+                vertical: 4,
+              ),
+              leading: Container(
+                width: 36,
+                height: 36,
+                decoration: BoxDecoration(
+                  color: RlsendColors.softTint(
+                    RlsendColors.success,
+                    brightness,
+                  ),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: const Icon(
+                  Icons.verified_user_rounded,
+                  color: RlsendColors.success,
+                  size: 18,
+                ),
+              ),
+              title: Text(snap.trustedPeers[i].name),
+              subtitle: Text(
+                'sha256:${snap.trustedPeers[i].fingerprint.substring(0, 16)}',
+              ),
+              trailing: IconButton(
+                tooltip: 'Remove trust',
+                color: RlsendColors.destructive,
+                icon: const Icon(Icons.delete_outline_rounded),
+                onPressed: () =>
+                    api.untrustPeer(fpHex: snap.trustedPeers[i].fingerprint),
+              ),
+            ),
+          ),
+        ],
+    ]);
+  }
+
+  Widget _buildOfferCard(api.IncomingOfferView o, Brightness brightness) {
+    return Card(
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(
+          color: RlsendColors.primary.withValues(alpha: 0.45),
+          width: 1.4,
+        ),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(
-              '${p.direction == 'send' ? 'Sending to' : 'Receiving from'} ${p.peerName}',
-              style: Theme.of(context).textTheme.titleSmall,
-            ),
-            const SizedBox(height: 8),
-            LinearProgressIndicator(value: frac),
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 12,
-              crossAxisAlignment: WrapCrossAlignment.center,
+            Row(
               children: [
-                Text('${_fmtBytes(done)} / ${_fmtBytes(total)}'),
-                Text('${_fmtBytes(p.bytesPerSec.toDouble())}/s'),
-                TextButton.icon(
-                  onPressed: () => api.setPaused(paused: !p.paused),
-                  icon: Icon(p.paused ? Icons.play_arrow : Icons.pause),
-                  label: Text(p.paused ? 'Resume' : 'Pause'),
+                Container(
+                  width: 38,
+                  height: 38,
+                  decoration: BoxDecoration(
+                    color: RlsendColors.softTint(
+                      RlsendColors.amber,
+                      brightness,
+                    ),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Icon(
+                    o.text != null
+                        ? Icons.text_snippet_rounded
+                        : Icons.move_to_inbox_rounded,
+                    color: RlsendColors.amber,
+                    size: 20,
+                  ),
                 ),
-                TextButton.icon(
-                  onPressed: () => api.cancelTransfer(),
-                  icon: const Icon(Icons.cancel),
-                  label: const Text('Cancel'),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '${o.peerName} (${o.peerFp.substring(0, 12)})',
+                        style: Theme.of(context).textTheme.titleSmall,
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        o.text != null
+                            ? 'Text: ${o.text}'
+                            : '${o.files.length} file(s) · ${formatBytes(o.totalBytes.toDouble())}',
+                        style: Theme.of(context).textTheme.bodySmall,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            Wrap(
+              spacing: 10,
+              runSpacing: 8,
+              children: [
+                FilledButton.icon(
+                  onPressed: () => api.respondOffer(
+                    offerId: o.id,
+                    accept: true,
+                    trust: false,
+                  ),
+                  icon: const Icon(Icons.check_rounded, size: 18),
+                  label: const Text('Accept'),
+                ),
+                FilledButton.tonalIcon(
+                  onPressed: () => api.respondOffer(
+                    offerId: o.id,
+                    accept: true,
+                    trust: true,
+                  ),
+                  icon: const Icon(Icons.verified_user_rounded, size: 18),
+                  label: const Text('Accept & Trust'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () => api.respondOffer(
+                    offerId: o.id,
+                    accept: false,
+                    trust: false,
+                  ),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: RlsendColors.destructive,
+                    side: BorderSide(
+                      color: RlsendColors.destructive.withValues(alpha: 0.45),
+                    ),
+                  ),
+                  icon: const Icon(Icons.close_rounded, size: 18),
+                  label: const Text('Reject'),
                 ),
               ],
             ),
@@ -451,485 +1413,177 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
   }
 
-  Widget _buildSendTab(api.EngineSnapshot snap) {
-    return ListView(
-      padding: const EdgeInsets.all(16),
-      children: [
-        if (snap.progress != null) _buildProgressCard(snap.progress!),
-        if (snap.lastError != null)
-          Card(
-            color: Theme.of(context).colorScheme.errorContainer,
-            child: Padding(
-              padding: const EdgeInsets.all(12),
-              child: Text(snap.lastError!),
-            ),
-          ),
-        if (snap.lastStatus != null)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 8),
-            child: Text(
-              snap.lastStatus!,
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-          ),
-        DropTarget(
-          onDragEntered: (_) => setState(() => _dragging = true),
-          onDragExited: (_) => setState(() => _dragging = false),
-          onDragDone: (details) {
-            setState(() {
-              _dragging = false;
-              for (final f in details.files) {
-                if (!_selectedPaths.contains(f.path)) {
-                  _selectedPaths.add(f.path);
-                }
-              }
-            });
-          },
-          child: Container(
-            padding: const EdgeInsets.all(20),
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(
-                color: _dragging
-                    ? Theme.of(context).colorScheme.primary
-                    : Theme.of(context).dividerColor,
-                width: _dragging ? 2 : 1,
-              ),
-            ),
-            child: Column(
-              children: [
-                const Icon(Icons.drive_folder_upload, size: 36),
-                const SizedBox(height: 8),
-                const Text('Drop files, folders, or archives here'),
-                const SizedBox(height: 12),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  alignment: WrapAlignment.center,
-                  children: [
-                    FilledButton.icon(
-                      onPressed: _pickFiles,
-                      icon: const Icon(Icons.insert_drive_file),
-                      label: const Text('Pick files'),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: _pickFolder,
-                      icon: const Icon(Icons.folder),
-                      label: const Text('Pick folder'),
-                    ),
-                    if (_selectedPaths.isNotEmpty)
-                      TextButton(
-                        onPressed: () => setState(_selectedPaths.clear),
-                        child: const Text('Clear'),
-                      ),
-                  ],
-                ),
-                if (_selectedPaths.isNotEmpty) ...[
-                  const SizedBox(height: 12),
-                  ..._selectedPaths.map(
-                    (p) => ListTile(
-                      dense: true,
-                      leading: const Icon(Icons.attachment, size: 18),
-                      title: Text(p, overflow: TextOverflow.ellipsis),
-                      trailing: IconButton(
-                        icon: const Icon(Icons.close, size: 18),
-                        onPressed: () =>
-                            setState(() => _selectedPaths.remove(p)),
-                      ),
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-        ),
-        const SizedBox(height: 20),
-        Text(
-          snap.peers.isEmpty
-              ? 'Nearby devices (auto-detecting...)'
-              : 'Nearby devices (${snap.peers.length} detected)',
-          style: Theme.of(context).textTheme.titleMedium,
-        ),
-        const SizedBox(height: 8),
-        if (snap.peers.isEmpty)
-          const Card(
-            child: Padding(
-              padding: EdgeInsets.all(16),
-              child: Text(
-                'Searching LAN via mDNS & UDP broadcast. Use manual address or pairing URI below if needed.',
-              ),
-            ),
-          )
-        else
-          ...snap.peers.map(
-            (p) => Card(
-              child: ListTile(
-                leading: Icon(
-                  p.trusted ? Icons.verified_user : Icons.devices,
-                ),
-                title: Text(p.name),
-                subtitle: Text(
-                  '${p.ip}:${p.port} · ${p.source} · ${p.fingerprint.substring(0, 12)}',
-                ),
-                trailing: Wrap(
-                  spacing: 4,
-                  children: [
-                    IconButton(
-                      tooltip: 'Send text',
-                      icon: const Icon(Icons.text_snippet),
-                      onPressed: () => _sendTextDialog(
-                        '${p.ip}:${p.port}',
-                        pinFp: p.fingerprint,
-                      ),
-                    ),
-                    FilledButton(
-                      onPressed: () => _sendTo(
-                        '${p.ip}:${p.port}',
-                        pinFp: p.fingerprint,
-                      ),
-                      child: const Text('Send'),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        const SizedBox(height: 20),
-        Text(
-          'Manual address or pairing URI',
-          style: Theme.of(context).textTheme.titleMedium,
-        ),
-        const SizedBox(height: 8),
-        Row(
-          children: [
-            Expanded(
-              child: TextField(
-                controller: _targetCtrl,
-                decoration: const InputDecoration(
-                  hintText: '192.168.1.10:41234 or rlsend://pair?...',
-                  border: OutlineInputBorder(),
-                ),
-              ),
-            ),
-            const SizedBox(width: 8),
-            IconButton.outlined(
-              tooltip: 'Send text',
-              icon: const Icon(Icons.text_snippet),
-              onPressed: () => _sendTextDialog(_targetCtrl.text.trim()),
-            ),
-            const SizedBox(width: 8),
-            FilledButton(
-              onPressed: () => _sendTo(_targetCtrl.text.trim()),
-              child: const Text('Send'),
-            ),
-          ],
-        ),
-      ],
-    );
-  }
-
-  Widget _buildReceiveTab(api.EngineSnapshot snap) {
-    return ListView(
-      padding: const EdgeInsets.all(16),
-      children: [
-        if (Platform.isAndroid && !_hasAllFilesAccess)
-          Card(
-            color: Theme.of(context).colorScheme.tertiaryContainer,
-            child: Padding(
-              padding: const EdgeInsets.all(14),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Saving to app-private folder',
-                    style: Theme.of(context).textTheme.titleSmall,
-                  ),
-                  const SizedBox(height: 4),
-                  const Text(
-                    'Grant "All files access" so received files appear directly in your public Download/rlsend folder.',
-                  ),
-                  const SizedBox(height: 8),
-                  FilledButton.icon(
-                    onPressed: () =>
-                        _storageChannel.invokeMethod('requestAllFilesAccess'),
-                    icon: const Icon(Icons.folder_shared),
-                    label: const Text('Save to public Downloads'),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        if (snap.lastError != null)
-          Card(
-            color: Theme.of(context).colorScheme.errorContainer,
-            child: Padding(
-              padding: const EdgeInsets.all(12),
-              child: Text(snap.lastError!),
-            ),
-          ),
-        Card(
-          child: ListTile(
-            dense: true,
-            leading: const Icon(Icons.folder),
-            title: const Text('Save location'),
-            subtitle: SelectableText(snap.settings.outDir),
-          ),
-        ),
-        if (snap.lastStatus != null)
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 6),
-            child: Text(
-              snap.lastStatus!,
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-          ),
-        if (snap.incomingOffers.isNotEmpty) ...[
-          Text(
-            'Incoming requests',
-            style: Theme.of(context).textTheme.titleMedium,
-          ),
-          const SizedBox(height: 8),
-          ...snap.incomingOffers.map(
-            (o) => Card(
-              color: Theme.of(context).colorScheme.secondaryContainer,
-              child: Padding(
-                padding: const EdgeInsets.all(14),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '${o.peerName} (${o.peerFp.substring(0, 12)})',
-                      style: Theme.of(context).textTheme.titleSmall,
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      o.text != null
-                          ? 'Text: ${o.text}'
-                          : '${o.files.length} file(s) · ${_fmtBytes(o.totalBytes.toDouble())}',
-                    ),
-                    const SizedBox(height: 10),
-                    Wrap(
-                      spacing: 8,
-                      children: [
-                        FilledButton(
-                          onPressed: () => api.respondOffer(
-                            offerId: o.id,
-                            accept: true,
-                            trust: false,
-                          ),
-                          child: const Text('Accept'),
-                        ),
-                        FilledButton.tonal(
-                          onPressed: () => api.respondOffer(
-                            offerId: o.id,
-                            accept: true,
-                            trust: true,
-                          ),
-                          child: const Text('Accept & Trust'),
-                        ),
-                        OutlinedButton(
-                          onPressed: () => api.respondOffer(
-                            offerId: o.id,
-                            accept: false,
-                            trust: false,
-                          ),
-                          child: const Text('Reject'),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(height: 16),
-        ],
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              children: [
-                Text(
-                  'Pair this device',
-                  style: Theme.of(context).textTheme.titleMedium,
-                ),
-                const SizedBox(height: 12),
-                Container(
-                  color: Colors.white,
-                  padding: const EdgeInsets.all(10),
-                  child: QrImageView(
-                    data: snap.pairingUri,
-                    size: 180,
-                  ),
-                ),
-                const SizedBox(height: 12),
-                SelectableText(
-                  snap.pairingUri,
-                  textAlign: TextAlign.center,
-                  style: Theme.of(context).textTheme.bodySmall,
-                ),
-                const SizedBox(height: 8),
-                OutlinedButton.icon(
-                  onPressed: () {
-                    Clipboard.setData(ClipboardData(text: snap.pairingUri));
-                    _snack('Pairing URI copied');
-                  },
-                  icon: const Icon(Icons.copy),
-                  label: const Text('Copy pairing URI'),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  'LAN IPs: ${snap.lanIps.isEmpty ? 'none' : snap.lanIps.join(', ')}',
-                  style: Theme.of(context).textTheme.bodySmall,
-                ),
-                Text(
-                  'SHA-256: ${snap.fingerprint.substring(0, 24)}…',
-                  style: Theme.of(context).textTheme.bodySmall,
-                ),
-              ],
-            ),
-          ),
-        ),
-        const SizedBox(height: 16),
-        Text(
-          'Received text snippets',
-          style: Theme.of(context).textTheme.titleMedium,
-        ),
-        const SizedBox(height: 8),
-        if (snap.texts.isEmpty)
-          const Card(
-            child: Padding(
-              padding: EdgeInsets.all(16),
-              child: Text('No text snippets received yet.'),
-            ),
-          )
-        else
-          ...snap.texts.map(
-            (t) => Card(
-              child: ListTile(
-                title: SelectableText(t.text),
-                subtitle: Text('From ${t.peerName}'),
-                trailing: IconButton(
-                  icon: const Icon(Icons.copy),
-                  onPressed: () {
-                    Clipboard.setData(ClipboardData(text: t.text));
-                    _snack('Copied to clipboard');
-                  },
-                ),
-              ),
-            ),
-          ),
-        const SizedBox(height: 16),
-        Text('Trusted devices', style: Theme.of(context).textTheme.titleMedium),
-        const SizedBox(height: 8),
-        if (snap.trustedPeers.isEmpty)
-          const Card(
-            child: Padding(
-              padding: EdgeInsets.all(16),
-              child: Text('No trusted devices yet.'),
-            ),
-          )
-        else
-          ...snap.trustedPeers.map(
-            (t) => Card(
-              child: ListTile(
-                leading: const Icon(Icons.verified_user),
-                title: Text(t.name),
-                subtitle: Text('sha256:${t.fingerprint.substring(0, 16)}'),
-                trailing: IconButton(
-                  tooltip: 'Remove trust',
-                  icon: const Icon(Icons.delete_outline),
-                  onPressed: () => api.untrustPeer(fpHex: t.fingerprint),
-                ),
-              ),
-            ),
-          ),
-      ],
-    );
-  }
-
   Widget _buildSettingsTab(api.EngineSnapshot snap) {
-    return ListView(
-      padding: const EdgeInsets.all(16),
-      children: [
-        TextField(
-          controller: _nameCtrl,
-          decoration: const InputDecoration(
-            labelText: 'Device name',
-            border: OutlineInputBorder(),
-          ),
-        ),
-        const SizedBox(height: 12),
-        Row(
-          children: [
-            Expanded(
-              child: TextField(
-                controller: _outDirCtrl,
+    final brightness = Theme.of(context).brightness;
+    return _wrapContent([
+      _buildSectionHeader('Identity & Storage'),
+      Card(
+        child: Padding(
+          padding: const EdgeInsets.all(18),
+          child: Column(
+            children: [
+              TextField(
+                controller: _nameCtrl,
                 decoration: const InputDecoration(
-                  labelText: 'Receive folder',
-                  border: OutlineInputBorder(),
+                  labelText: 'Device name',
+                  prefixIcon: Icon(Icons.badge_outlined, size: 20),
                 ),
               ),
-            ),
-            const SizedBox(width: 8),
-            IconButton.outlined(
-              icon: const Icon(Icons.folder_open),
-              onPressed: () async {
-                final uri = await FilePicker.pickDirectory();
-                if (uri != null) {
-                  _outDirCtrl.text =
-                      uri.isScheme('file') ? uri.toFilePath() : uri.toString();
-                }
-              },
-            ),
-          ],
-        ),
-        const SizedBox(height: 12),
-        DropdownButtonFormField<String>(
-          initialValue: _conflict,
-          decoration: const InputDecoration(
-            labelText: 'Conflict policy',
-            border: OutlineInputBorder(),
+              const SizedBox(height: 14),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _outDirCtrl,
+                      decoration: const InputDecoration(
+                        labelText: 'Receive folder',
+                        prefixIcon: Icon(Icons.folder_outlined, size: 20),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  IconButton.outlined(
+                    tooltip: 'Choose folder',
+                    style: IconButton.styleFrom(
+                      minimumSize: const Size(48, 48),
+                      side: BorderSide(color: RlsendColors.border(brightness)),
+                    ),
+                    icon: const Icon(Icons.folder_open_rounded),
+                    onPressed: () async {
+                      final uri = await FilePicker.pickDirectory();
+                      if (uri != null) {
+                        _outDirCtrl.text = uri.isScheme('file')
+                            ? uri.toFilePath()
+                            : uri.toString();
+                      }
+                    },
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              DropdownButtonFormField<String>(
+                initialValue: _conflict,
+                decoration: const InputDecoration(
+                  labelText: 'Conflict policy',
+                  prefixIcon: Icon(Icons.rule_folder_outlined, size: 20),
+                ),
+                items: const [
+                  DropdownMenuItem(value: 'rename', child: Text('Rename')),
+                  DropdownMenuItem(
+                    value: 'overwrite',
+                    child: Text('Overwrite'),
+                  ),
+                  DropdownMenuItem(value: 'skip', child: Text('Skip')),
+                  DropdownMenuItem(value: 'ask', child: Text('Ask')),
+                ],
+                onChanged: (v) => setState(() => _conflict = v ?? 'rename'),
+              ),
+            ],
           ),
-          items: const [
-            DropdownMenuItem(value: 'rename', child: Text('Rename')),
-            DropdownMenuItem(value: 'overwrite', child: Text('Overwrite')),
-            DropdownMenuItem(value: 'skip', child: Text('Skip')),
-            DropdownMenuItem(value: 'ask', child: Text('Ask')),
-          ],
-          onChanged: (v) => setState(() => _conflict = v ?? 'rename'),
         ),
-        const SizedBox(height: 16),
-        Text('Max parallel TCP streams: $_streams'),
-        Slider(
-          value: _streams.toDouble(),
-          min: 1,
-          max: 16,
-          divisions: 15,
-          label: '$_streams',
-          onChanged: (v) => setState(() => _streams = v.round()),
-        ),
-        SwitchListTile(
-          title: const Text('Fast zstd compression'),
-          subtitle: const Text('Auto-skips already-compressed files & media'),
-          value: _compress,
-          onChanged: (v) => setState(() => _compress = v),
-        ),
-        TextField(
-          controller: _maxKbpsCtrl,
-          keyboardType: TextInputType.number,
-          decoration: const InputDecoration(
-            labelText: 'Bandwidth limit (KB/s, 0 = unlimited)',
-            border: OutlineInputBorder(),
+      ),
+      const SizedBox(height: 22),
+
+      _buildSectionHeader('Transfer Engine'),
+      Card(
+        child: Padding(
+          padding: const EdgeInsets.all(18),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'Max parallel TCP streams',
+                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
+                    ),
+                  ),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: RlsendColors.softTint(
+                        RlsendColors.primary,
+                        brightness,
+                      ),
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      '$_streams',
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w700,
+                        color: RlsendColors.primary,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              Slider(
+                value: _streams.toDouble(),
+                min: 1,
+                max: 16,
+                divisions: 15,
+                label: '$_streams',
+                onChanged: (v) => setState(() => _streams = v.round()),
+              ),
+              const Divider(),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Fast zstd compression'),
+                subtitle:
+                    const Text('Auto-skips already-compressed files & media'),
+                value: _compress,
+                onChanged: (v) => setState(() => _compress = v),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _maxKbpsCtrl,
+                keyboardType: TextInputType.number,
+                decoration: const InputDecoration(
+                  labelText: 'Bandwidth limit (KB/s, 0 = unlimited)',
+                  prefixIcon: Icon(Icons.speed_rounded, size: 20),
+                ),
+              ),
+            ],
           ),
         ),
-        const SizedBox(height: 16),
-        FilledButton.icon(
+      ),
+      const SizedBox(height: 20),
+      Align(
+        alignment: Alignment.centerRight,
+        child: FilledButton.icon(
           onPressed: _saveSettings,
-          icon: const Icon(Icons.save),
+          icon: const Icon(Icons.save_rounded, size: 18),
           label: const Text('Save settings'),
         ),
-      ],
+      ),
+    ]);
+  }
+}
+
+class _InfoChip extends StatelessWidget {
+  const _InfoChip({required this.label});
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    final brightness = Theme.of(context).brightness;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+      decoration: BoxDecoration(
+        color: RlsendColors.muted(brightness),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: RlsendColors.border(brightness)),
+      ),
+      child: Text(
+        label,
+        style: Theme.of(context).textTheme.bodySmall?.copyWith(fontSize: 11.5),
+      ),
     );
   }
 }

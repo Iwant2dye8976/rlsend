@@ -552,6 +552,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  BigInt dco_decode_box_autoadd_u_64(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_u_64(raw);
+  }
+
+  @protected
   EngineSnapshot dco_decode_engine_snapshot(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = dcoDecodeList(raw);
@@ -575,6 +581,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  FileProgressView dco_decode_file_progress_view(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = dcoDecodeList(raw);
+    if (arr.length != 4)
+      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
+    return FileProgressView(
+      relPath: dco_decode_String(arr[0]),
+      doneBytes: dco_decode_u_64(arr[1]),
+      totalBytes: dco_decode_u_64(arr[2]),
+      completed: dco_decode_bool(arr[3]),
+    );
+  }
+
+  @protected
   IncomingOfferView dco_decode_incoming_offer_view(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = dcoDecodeList(raw);
@@ -594,6 +614,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   List<String> dco_decode_list_String(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dcoDecodeList(raw).map(dco_decode_String).toList();
+  }
+
+  @protected
+  List<FileProgressView> dco_decode_list_file_progress_view(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dcoDecodeList(raw).map(dco_decode_file_progress_view).toList();
   }
 
   @protected
@@ -639,6 +665,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  BigInt? dco_decode_opt_box_autoadd_u_64(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_box_autoadd_u_64(raw);
+  }
+
+  @protected
   PairTarget dco_decode_pair_target(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = dcoDecodeList(raw);
@@ -672,8 +704,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ProgressView dco_decode_progress_view(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = dcoDecodeList(raw);
-    if (arr.length != 8)
-      throw Exception('unexpected arr length: expect 8 but see ${arr.length}');
+    if (arr.length != 10)
+      throw Exception('unexpected arr length: expect 10 but see ${arr.length}');
     return ProgressView(
       direction: dco_decode_String(arr[0]),
       peerName: dco_decode_String(arr[1]),
@@ -682,7 +714,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       doneFiles: dco_decode_u_32(arr[4]),
       totalFiles: dco_decode_u_32(arr[5]),
       bytesPerSec: dco_decode_u_64(arr[6]),
-      paused: dco_decode_bool(arr[7]),
+      etaSecs: dco_decode_opt_box_autoadd_u_64(arr[7]),
+      paused: dco_decode_bool(arr[8]),
+      files: dco_decode_list_file_progress_view(arr[9]),
     );
   }
 
@@ -786,6 +820,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  BigInt sse_decode_box_autoadd_u_64(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_u_64(deserializer));
+  }
+
+  @protected
   EngineSnapshot sse_decode_engine_snapshot(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_ready = sse_decode_bool(deserializer);
@@ -819,6 +859,21 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  FileProgressView sse_decode_file_progress_view(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_relPath = sse_decode_String(deserializer);
+    var var_doneBytes = sse_decode_u_64(deserializer);
+    var var_totalBytes = sse_decode_u_64(deserializer);
+    var var_completed = sse_decode_bool(deserializer);
+    return FileProgressView(
+      relPath: var_relPath,
+      doneBytes: var_doneBytes,
+      totalBytes: var_totalBytes,
+      completed: var_completed,
+    );
+  }
+
+  @protected
   IncomingOfferView sse_decode_incoming_offer_view(
     SseDeserializer deserializer,
   ) {
@@ -847,6 +902,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var ans_ = <String>[];
     for (var idx_ = 0; idx_ < len_; ++idx_) {
       ans_.add(sse_decode_String(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
+  List<FileProgressView> sse_decode_list_file_progress_view(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <FileProgressView>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_file_progress_view(deserializer));
     }
     return ans_;
   }
@@ -937,6 +1006,17 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  BigInt? sse_decode_opt_box_autoadd_u_64(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_u_64(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
   PairTarget sse_decode_pair_target(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_ip = sse_decode_String(deserializer);
@@ -980,7 +1060,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_doneFiles = sse_decode_u_32(deserializer);
     var var_totalFiles = sse_decode_u_32(deserializer);
     var var_bytesPerSec = sse_decode_u_64(deserializer);
+    var var_etaSecs = sse_decode_opt_box_autoadd_u_64(deserializer);
     var var_paused = sse_decode_bool(deserializer);
+    var var_files = sse_decode_list_file_progress_view(deserializer);
     return ProgressView(
       direction: var_direction,
       peerName: var_peerName,
@@ -989,7 +1071,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       doneFiles: var_doneFiles,
       totalFiles: var_totalFiles,
       bytesPerSec: var_bytesPerSec,
+      etaSecs: var_etaSecs,
       paused: var_paused,
+      files: var_files,
     );
   }
 
@@ -1099,6 +1183,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_box_autoadd_u_64(BigInt self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_u_64(self, serializer);
+  }
+
+  @protected
   void sse_encode_engine_snapshot(
     EngineSnapshot self,
     SseSerializer serializer,
@@ -1117,6 +1207,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_list_text_message_view(self.texts, serializer);
     sse_encode_opt_String(self.lastStatus, serializer);
     sse_encode_opt_String(self.lastError, serializer);
+  }
+
+  @protected
+  void sse_encode_file_progress_view(
+    FileProgressView self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.relPath, serializer);
+    sse_encode_u_64(self.doneBytes, serializer);
+    sse_encode_u_64(self.totalBytes, serializer);
+    sse_encode_bool(self.completed, serializer);
   }
 
   @protected
@@ -1139,6 +1241,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_i_32(self.length, serializer);
     for (final item in self) {
       sse_encode_String(item, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_list_file_progress_view(
+    List<FileProgressView> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_file_progress_view(item, serializer);
     }
   }
 
@@ -1224,6 +1338,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_opt_box_autoadd_u_64(BigInt? self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_u_64(self, serializer);
+    }
+  }
+
+  @protected
   void sse_encode_pair_target(PairTarget self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.ip, serializer);
@@ -1253,7 +1377,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_u_32(self.doneFiles, serializer);
     sse_encode_u_32(self.totalFiles, serializer);
     sse_encode_u_64(self.bytesPerSec, serializer);
+    sse_encode_opt_box_autoadd_u_64(self.etaSecs, serializer);
     sse_encode_bool(self.paused, serializer);
+    sse_encode_list_file_progress_view(self.files, serializer);
   }
 
   @protected
