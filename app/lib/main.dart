@@ -125,6 +125,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     setState(() => _hasAllFilesAccess = granted);
     final snap = _snap;
     if (granted &&
+        _settingsLoaded &&
         snap != null &&
         snap.ready &&
         snap.settings.outDir.contains('/Android/data/')) {

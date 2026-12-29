@@ -127,6 +127,7 @@ struct Engine {
     id: DeviceIdentity,
     trust: TrustStore,
     port: u16,
+    settings_path: PathBuf,
     live_out_dir: Arc<std::sync::RwLock<PathBuf>>,
     discovery: Mutex<Option<DiscoveryHandle>>,
     lan_ips_cache: Mutex<(std::time::Instant, Vec<String>)>,
@@ -134,6 +135,79 @@ struct Engine {
 }
 
 static ENGINE: OnceLock<Engine> = OnceLock::new();
+
+fn normalize_conflict(s: &str) -> &'static str {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "overwrite" => "overwrite",
+        "skip" => "skip",
+        "ask" => "ask",
+        _ => "rename",
+    }
+}
+
+fn load_settings(path: &std::path::Path, default_name: &str, default_out_dir: &str) -> SettingsView {
+    let mut s = SettingsView {
+        device_name: default_name.to_string(),
+        out_dir: default_out_dir.to_string(),
+        conflict: "rename".into(),
+        streams: 4,
+        compress: true,
+        max_kbps: 0,
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return s;
+    };
+    for line in raw.trim_start_matches('\u{feff}').lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let val = v.trim();
+        match k.trim() {
+            "device_name" if !val.is_empty() => s.device_name = val.to_string(),
+            "out_dir" if !val.is_empty() => s.out_dir = val.to_string(),
+            "conflict" => s.conflict = normalize_conflict(val).into(),
+            "streams" => {
+                if let Ok(n) = val.parse::<u32>() {
+                    s.streams = n.clamp(1, 16);
+                }
+            }
+            "compress" => {
+                if let Ok(b) = val.parse::<bool>() {
+                    s.compress = b;
+                }
+            }
+            "max_kbps" => {
+                if let Ok(n) = val.parse::<u64>() {
+                    s.max_kbps = n;
+                }
+            }
+            _ => {}
+        }
+    }
+    s
+}
+
+fn save_settings(path: &std::path::Path, s: &SettingsView) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).context("create settings directory")?;
+    }
+    let body = format!(
+        "device_name={}\nout_dir={}\nconflict={}\nstreams={}\ncompress={}\nmax_kbps={}\n",
+        s.device_name.replace(['\r', '\n'], " "),
+        s.out_dir.replace(['\r', '\n'], " "),
+        normalize_conflict(&s.conflict),
+        s.streams.clamp(1, 16),
+        s.compress,
+        s.max_kbps
+    );
+    let tmp = path.with_extension("conf.tmp");
+    std::fs::write(&tmp, body).with_context(|| format!("write {}", tmp.display()))?;
+    if path.exists() {
+        let _ = std::fs::remove_file(path);
+    }
+    std::fs::rename(&tmp, path).with_context(|| format!("rename {}", path.display()))?;
+    Ok(())
+}
 
 fn parse_conflict(s: &str) -> ConflictPolicy {
     match s.to_ascii_lowercase().as_str() {
@@ -246,7 +320,9 @@ pub fn init_engine(
     }
 
     let cfg_path = PathBuf::from(&config_dir);
-    let id = load_or_create_identity(&cfg_path, &device_name)?;
+    let settings_path = cfg_path.join("settings.conf");
+    let initial_settings = load_settings(&settings_path, &device_name, &out_dir);
+    let id = load_or_create_identity(&cfg_path, &initial_settings.device_name)?;
     let trust = TrustStore::load(&cfg_path)?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -254,14 +330,7 @@ pub fn init_engine(
         .context("start tokio runtime")?;
 
     let shared = Arc::new(Mutex::new(SharedState {
-        settings: SettingsView {
-            device_name: device_name.clone(),
-            out_dir: out_dir.clone(),
-            conflict: "rename".into(),
-            streams: 4,
-            compress: true,
-            max_kbps: 0,
-        },
+        settings: initial_settings.clone(),
         incoming: Vec::new(),
         pending: HashMap::new(),
         progress: None,
@@ -376,13 +445,13 @@ pub fn init_engine(
     let srv_trust = trust.clone();
     let srv_shared = shared.clone();
     let srv_evt = evt_tx.clone();
-    let live_out_dir = Arc::new(std::sync::RwLock::new(PathBuf::from(&out_dir)));
+    let live_out_dir = Arc::new(std::sync::RwLock::new(PathBuf::from(&initial_settings.out_dir)));
     let srv_opts = ReceiveOptions {
         bind: format!("0.0.0.0:{port}"),
-        device_name: device_name.clone(),
-        out_dir: PathBuf::from(&out_dir),
+        device_name: initial_settings.device_name.clone(),
+        out_dir: PathBuf::from(&initial_settings.out_dir),
         live_out_dir: Some(live_out_dir.clone()),
-        conflict: ConflictPolicy::Rename,
+        conflict: parse_conflict(&initial_settings.conflict),
         accept_all: false,
         trust_store: Some(srv_trust),
         approve: Some(approve),
@@ -396,13 +465,14 @@ pub fn init_engine(
 
     let disc = {
         let _guard = rt.enter();
-        DiscoveryHandle::start(device_name, id.fingerprint, port, true)
+        DiscoveryHandle::start(initial_settings.device_name.clone(), id.fingerprint, port, true)
     };
     let engine = Engine {
         rt,
         id,
         trust,
         port,
+        settings_path,
         live_out_dir,
         discovery: Mutex::new(Some(disc)),
         lan_ips_cache: Mutex::new((
@@ -429,16 +499,28 @@ pub fn update_settings(
     max_kbps: u64,
 ) -> Result<()> {
     let eng = ENGINE.get().context("engine not initialized")?;
-    *eng.live_out_dir.write().unwrap() = PathBuf::from(&out_dir);
     let mut st = eng.shared.lock().unwrap();
-    st.settings = SettingsView {
-        device_name,
-        out_dir,
-        conflict,
+    let clean_name = device_name.trim();
+    let clean_out = out_dir.trim();
+    let new_settings = SettingsView {
+        device_name: if clean_name.is_empty() {
+            st.settings.device_name.clone()
+        } else {
+            clean_name.to_string()
+        },
+        out_dir: if clean_out.is_empty() {
+            st.settings.out_dir.clone()
+        } else {
+            clean_out.to_string()
+        },
+        conflict: normalize_conflict(&conflict).into(),
         streams: streams.clamp(1, 16),
         compress,
         max_kbps,
     };
+    save_settings(&eng.settings_path, &new_settings)?;
+    *eng.live_out_dir.write().unwrap() = PathBuf::from(&new_settings.out_dir);
+    st.settings = new_settings;
     st.last_status = Some("Settings updated".into());
     Ok(())
 }
@@ -643,4 +725,61 @@ pub(crate) fn cancel_item_prefix(prefix: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_round_trip_and_defaults() {
+        let path = std::env::temp_dir().join(format!(
+            "rlsend_settings_test_{}.conf",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        let d = load_settings(&path, "def-host", "/def/out");
+        assert_eq!(d.device_name, "def-host");
+        assert_eq!(d.out_dir, "/def/out");
+        assert_eq!(d.conflict, "rename");
+        assert_eq!(d.streams, 4);
+        assert!(d.compress);
+        assert_eq!(d.max_kbps, 0);
+
+        let saved = SettingsView {
+            device_name: "laptop".into(),
+            out_dir: "C:\\Downloads\\rlsend".into(),
+            conflict: "overwrite".into(),
+            streams: 8,
+            compress: false,
+            max_kbps: 2048,
+        };
+        save_settings(&path, &saved).unwrap();
+
+        let loaded = load_settings(&path, "def-host", "/def/out");
+        assert_eq!(loaded.device_name, "laptop");
+        assert_eq!(loaded.out_dir, "C:\\Downloads\\rlsend");
+        assert_eq!(loaded.conflict, "overwrite");
+        assert_eq!(loaded.streams, 8);
+        assert!(!loaded.compress);
+        assert_eq!(loaded.max_kbps, 2048);
+
+        // Handles UTF-8 BOM, invalid conflict value, and out-of-range streams safely.
+        std::fs::write(
+            &path,
+            "\u{feff}device_name=phone\nout_dir=/tmp/a=b\nconflict=bogus\nstreams=99\ncompress=true\nmax_kbps=512\n",
+        )
+        .unwrap();
+        let recovered = load_settings(&path, "def-host", "/def/out");
+        assert_eq!(recovered.device_name, "phone");
+        assert_eq!(recovered.out_dir, "/tmp/a=b");
+        assert_eq!(recovered.conflict, "rename");
+        assert_eq!(recovered.streams, 16);
+        assert!(recovered.compress);
+        assert_eq!(recovered.max_kbps, 512);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("conf.tmp"));
+    }
 }
