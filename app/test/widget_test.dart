@@ -4,6 +4,7 @@ import 'package:rlsend_app/main.dart';
 import 'package:rlsend_app/src/rust/api.dart' as api;
 import 'package:rlsend_app/src/ui/file_icons.dart';
 import 'package:rlsend_app/src/ui/pair_device_card.dart';
+import 'package:rlsend_app/src/ui/status_banner.dart';
 import 'package:rlsend_app/src/ui/theme.dart';
 import 'package:rlsend_app/src/ui/transfer_progress_panel.dart';
 
@@ -275,5 +276,37 @@ void main() {
     expect(copiedAddr, '192.168.1.120:41234');
     expect(uriCopied, true);
     expect(fpCopied, true);
+  });
+
+  test('humanizeStatusMessage formats raw byte counts', () {
+    expect(
+      humanizeStatusMessage('Received 4 file(s) (8780867076 B) — Redmi Turbo 3'),
+      'Received 4 file(s) (8.18 GiB) — Redmi Turbo 3',
+    );
+    expect(humanizeStatusMessage('Settings saved'), 'Settings saved');
+  });
+
+  testWidgets('StatusToastBanner shows persistent sending pill and close button', (tester) async {
+    bool dismissed = false;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildRlsendTheme(Brightness.dark),
+        home: Scaffold(
+          body: StatusToastBanner(
+            message: 'Sending 4 item(s)...',
+            tone: NotificationTone.active,
+            visible: true,
+            persistent: true,
+            onClose: () => dismissed = true,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    expect(find.text('Sending 4 item(s)...'), findsOneWidget);
+    expect(find.text('Sending'), findsOneWidget);
+    await tester.tap(find.byTooltip('Dismiss'));
+    expect(dismissed, true);
   });
 }

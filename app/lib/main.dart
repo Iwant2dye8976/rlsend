@@ -14,6 +14,7 @@ import 'src/rust/cancel_item.dart';
 import 'src/rust/frb_generated.dart';
 import 'src/ui/file_icons.dart';
 import 'src/ui/pair_device_card.dart';
+import 'src/ui/status_banner.dart';
 import 'src/ui/theme.dart';
 import 'src/ui/transfer_progress_panel.dart';
 
@@ -78,6 +79,19 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   final Set<String> _cancelledItemKeys = {};
   bool _hadActiveProgress = false;
   bool _refreshInFlight = false;
+
+  // Unified in-app notification state (fades out after delay; sending stays visible until done).
+  String? _notifText;
+  NotificationTone _notifTone = NotificationTone.info;
+  bool _notifVisible = false;
+  bool _notifPersistent = false;
+  Timer? _notifTimer;
+  String? _lastSeenStatus;
+  String? _lastSeenError;
+
+  // Throttle Android system notification updates.
+  String? _lastSysNotifKey;
+  DateTime _lastSysNotifAt = DateTime.fromMillisecondsSinceEpoch(0);
 
   final ScrollController _selectedScrollCtrl = ScrollController();
   final _targetCtrl = TextEditingController();
@@ -144,10 +158,21 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           ? _androidPublicDownloads
           : '${downloads.path}${Platform.pathSeparator}rlsend';
       if (mounted) setState(() => _hasAllFilesAccess = hasAccess);
+      String? androidName;
+      if (Platform.isAndroid) {
+        try {
+          final fetched =
+              await _storageChannel.invokeMethod<String>('getDeviceName');
+          if (fetched != null && fetched.trim().isNotEmpty) {
+            androidName = fetched.trim();
+          }
+        } catch (_) {}
+      }
       final rawHost = Platform.localHostname;
-      final name = rawHost.isNotEmpty && rawHost.toLowerCase() != 'localhost'
-          ? rawHost
-          : 'rlsend-${Platform.operatingSystem}';
+      final name = androidName ??
+          (rawHost.isNotEmpty && rawHost.toLowerCase() != 'localhost'
+              ? rawHost
+              : 'rlsend-${Platform.operatingSystem}');
       final snap = await api.initEngine(
         configDir: configDir,
         deviceName: name,
@@ -177,10 +202,116 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
-  void _applySnapshot(api.EngineSnapshot snap) {
+  void _showNotification(
+    String rawText, {
+    NotificationTone? tone,
+    bool persistent = false,
+  }) {
+    final text = humanizeStatusMessage(rawText);
+    final resolvedTone =
+        tone ?? toneForStatus(text, isActive: persistent);
+    _notifTimer?.cancel();
+    _notifText = text;
+    _notifTone = resolvedTone;
+    _notifPersistent = persistent;
+    _notifVisible = true;
+    if (!persistent) {
+      final delay = resolvedTone == NotificationTone.error
+          ? const Duration(seconds: 8)
+          : const Duration(milliseconds: 4500);
+      _notifTimer = Timer(delay, () {
+        if (!mounted) return;
+        setState(() => _notifVisible = false);
+      });
+    }
+  }
+
+  void _dismissNotification() {
+    _notifTimer?.cancel();
     setState(() {
-      final hasProgress = snap.progress != null;
-      if (_hadActiveProgress && !hasProgress) {
+      _notifVisible = false;
+      _notifPersistent = false;
+    });
+  }
+
+  void _syncAndroidTransferNotification(
+    api.EngineSnapshot snap, {
+    required bool justFinished,
+  }) {
+    if (!Platform.isAndroid) return;
+    final p = snap.progress;
+    if (p != null) {
+      final isSend = p.direction == 'send';
+      final total = p.totalBytes.toDouble();
+      final done = p.doneBytes.toDouble();
+      final pct = total > 0 ? ((done / total).clamp(0.0, 1.0) * 100).round() : 0;
+      final eta = formatEta(
+        p.etaSecs?.toInt(),
+        paused: p.paused,
+        completed: p.totalFiles > 0 && p.doneFiles >= p.totalFiles,
+      );
+      final title = p.paused
+          ? (isSend
+              ? 'Paused sending to ${p.peerName}'
+              : 'Paused receiving from ${p.peerName}')
+          : (isSend
+              ? 'Sending to ${p.peerName}'
+              : 'Receiving from ${p.peerName}');
+      final body =
+          '$pct% · ${p.doneFiles}/${p.totalFiles} files · ${formatBytes(done)} / ${formatBytes(total)} · $eta';
+      final key =
+          '${p.direction}|${p.paused}|$pct|${p.doneFiles}/${p.totalFiles}';
+      final now = DateTime.now();
+      final elapsedMs = now.difference(_lastSysNotifAt).inMilliseconds;
+      if (key == _lastSysNotifKey && elapsedMs < 1500) return;
+      if (elapsedMs < 350 && !p.paused && pct < 100) return;
+      _lastSysNotifKey = key;
+      _lastSysNotifAt = now;
+      _storageChannel.invokeMethod('updateTransferNotification', {
+        'title': title,
+        'body': body,
+        'progress': pct,
+        'indeterminate': total <= 0,
+        'ongoing': true,
+        'isSend': isSend,
+        'completed': false,
+      }).catchError((_) {});
+      return;
+    }
+
+    if (justFinished) {
+      _lastSysNotifKey = null;
+      _lastSysNotifAt = DateTime.now();
+      final hasErr = snap.lastError != null;
+      final body = hasErr
+          ? humanizeStatusMessage(snap.lastError!)
+          : (snap.lastStatus != null
+              ? humanizeStatusMessage(snap.lastStatus!)
+              : 'Transfer finished');
+      _storageChannel.invokeMethod('updateTransferNotification', {
+        'title': hasErr ? 'Transfer failed' : 'Transfer complete',
+        'body': body,
+        'progress': 0,
+        'indeterminate': false,
+        'ongoing': false,
+        'isSend': false,
+        'completed': !hasErr,
+      }).catchError((_) {});
+    }
+  }
+
+  void _applySnapshot(api.EngineSnapshot snap) {
+    final prevProgress = _snap?.progress;
+    final hasProgress = snap.progress != null;
+    final justFinished = _hadActiveProgress && !hasProgress;
+    final isActiveSend = snap.progress?.direction == 'send';
+    final statusChanged =
+        snap.lastStatus != null && snap.lastStatus != _lastSeenStatus;
+    final errorChanged =
+        snap.lastError != null && snap.lastError != _lastSeenError;
+
+    setState(() {
+      if (justFinished) {
         _cancelledItemKeys.clear();
       }
       _hadActiveProgress = hasProgress;
@@ -194,13 +325,40 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         _maxKbpsCtrl.text = snap.settings.maxKbps.toString();
         _settingsLoaded = true;
       }
+
+      if (errorChanged) {
+        _lastSeenError = snap.lastError;
+        _showNotification(snap.lastError!, tone: NotificationTone.error);
+      } else if (statusChanged) {
+        _lastSeenStatus = snap.lastStatus;
+        final lower = snap.lastStatus!.toLowerCase();
+        final keepOpen =
+            isActiveSend || (hasProgress && lower.startsWith('sending '));
+        _showNotification(snap.lastStatus!, persistent: keepOpen);
+      } else if (justFinished && _notifPersistent) {
+        _showNotification(
+          snap.lastStatus ?? 'Transfer complete',
+          tone: snap.lastError != null
+              ? NotificationTone.error
+              : NotificationTone.success,
+        );
+      } else if (prevProgress == null && isActiveSend) {
+        _showNotification(
+          'Sending ${snap.progress!.totalFiles} item(s) to ${snap.progress!.peerName}...',
+          tone: NotificationTone.active,
+          persistent: true,
+        );
+      }
     });
+
+    _syncAndroidTransferNotification(snap, justFinished: justFinished);
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _poll?.cancel();
+    _notifTimer?.cancel();
     _selectedScrollCtrl.dispose();
     _targetCtrl.dispose();
     _textCtrl.dispose();
@@ -210,9 +368,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     super.dispose();
   }
 
-  void _snack(String msg) {
+  void _snack(String msg, {NotificationTone? tone, bool persistent = false}) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+    setState(() => _showNotification(msg, tone: tone, persistent: persistent));
   }
 
   bool _isFolderPath(String path) {
@@ -340,7 +498,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         paths: List.of(_selectedPaths),
         pinFp: pinFp,
       );
-      _snack('Sending ${_selectedPaths.length} item(s)...');
+      _snack(
+        'Sending ${_selectedPaths.length} item(s)...',
+        tone: NotificationTone.active,
+        persistent: true,
+      );
     } catch (e) {
       _snack('Send error: $e');
     }
@@ -590,6 +752,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     onTogglePause: () => api.setPaused(paused: !progress.paused),
                     onCancel: () => api.cancelTransfer(),
                   ),
+                if (_notifText != null)
+                  StatusToastBanner(
+                    message: _notifText!,
+                    tone: _notifTone,
+                    visible: _notifVisible,
+                    persistent: _notifPersistent,
+                    onClose: _dismissNotification,
+                  ),
                 Expanded(child: body),
               ],
             ),
@@ -610,48 +780,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 destinations: destinations,
               ),
             ),
-    );
-  }
-
-  Widget _buildStatusBanner(String text, {bool isError = false}) {
-    final brightness = Theme.of(context).brightness;
-    final color = isError
-        ? RlsendColors.dangerColor(brightness)
-        : RlsendColors.accent(brightness);
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 12),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-        decoration: BoxDecoration(
-          color: isError
-              ? RlsendColors.softTint(color, brightness)
-              : RlsendColors.muted(brightness),
-          borderRadius: BorderRadius.circular(10),
-          border: Border.all(
-            color: isError
-                ? color.withValues(alpha: 0.35)
-                : RlsendColors.border(brightness),
-          ),
-        ),
-        child: Row(
-          children: [
-            Icon(
-              isError ? Icons.error_outline_rounded : Icons.info_outline_rounded,
-              size: 17,
-              color: isError ? color : RlsendColors.mutedFg(brightness),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                text,
-                style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      color: isError ? color : RlsendColors.mutedFg(brightness),
-                    ),
-              ),
-            ),
-          ],
-        ),
-      ),
     );
   }
 
@@ -692,11 +820,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final totalRows = _selectedPaths.length + orphanGroups.length;
 
     return _wrapContent([
-      if (snap.lastError != null)
-        _buildStatusBanner(snap.lastError!, isError: true),
-      if (snap.lastStatus != null && activeSendProgress == null)
-        _buildStatusBanner(snap.lastStatus!),
-
       // Unified Drop Zone + Selected Items + Inline Transfer Progress
       DropTarget(
         onDragEntered: (_) => setState(() => _dragging = true),
@@ -1083,9 +1206,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Widget _buildPeerCard(api.PeerView p, Brightness brightness) {
-    final accent = p.trusted
-        ? RlsendColors.successColor(brightness)
-        : RlsendColors.accent(brightness);
+    final accent = RlsendColors.accent(brightness);
+    final trustedColor = RlsendColors.successColor(brightness);
     return Card(
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
@@ -1099,7 +1221,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 borderRadius: BorderRadius.circular(10),
               ),
               child: Icon(
-                p.trusted ? Icons.verified_user_outlined : Icons.devices_rounded,
+                Icons.devices_rounded,
                 color: accent,
                 size: 19,
               ),
@@ -1119,7 +1241,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                         ),
                       ),
                       if (p.trusted) ...[
-                        const SizedBox(width: 6),
+                        const SizedBox(width: 8),
                         Container(
                           padding: const EdgeInsets.symmetric(
                             horizontal: 7,
@@ -1127,18 +1249,32 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                           ),
                           decoration: BoxDecoration(
                             color: RlsendColors.softTint(
-                              RlsendColors.successColor(brightness),
+                              trustedColor,
                               brightness,
                             ),
                             borderRadius: BorderRadius.circular(999),
-                          ),
-                          child: Text(
-                            'Trusted',
-                            style: TextStyle(
-                              fontSize: 10.5,
-                              fontWeight: FontWeight.w700,
-                              color: RlsendColors.successColor(brightness),
+                            border: Border.all(
+                              color: trustedColor.withValues(alpha: 0.35),
                             ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.verified_user_outlined,
+                                size: 12,
+                                color: trustedColor,
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                'Trusted',
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: trustedColor,
+                                ),
+                              ),
+                            ],
                           ),
                         ),
                       ],
@@ -1237,10 +1373,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         ),
         const SizedBox(height: 16),
       ],
-
-      if (snap.lastError != null)
-        _buildStatusBanner(snap.lastError!, isError: true),
-      if (snap.lastStatus != null) _buildStatusBanner(snap.lastStatus!),
 
       // Incoming requests
       if (snap.incomingOffers.isNotEmpty) ...[
