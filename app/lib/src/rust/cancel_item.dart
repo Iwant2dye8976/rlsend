@@ -11,12 +11,21 @@ typedef _FreeDart = void Function(ffi.Pointer<ffi.Uint8> ptr, int len);
 typedef _CancelItemNative = ffi.Int32 Function(ffi.Pointer<ffi.Uint8> ptr);
 typedef _CancelItemDart = int Function(ffi.Pointer<ffi.Uint8> ptr);
 
+typedef _RefreshDiscoveryNative = ffi.Int32 Function();
+typedef _RefreshDiscoveryDart = int Function();
+
 class _NativeCancelBridge {
-  _NativeCancelBridge._(this._alloc, this._free, this._cancelItem);
+  _NativeCancelBridge._(
+    this._alloc,
+    this._free,
+    this._cancelItem,
+    this._refreshDiscovery,
+  );
 
   final _AllocDart _alloc;
   final _FreeDart _free;
   final _CancelItemDart _cancelItem;
+  final _RefreshDiscoveryDart _refreshDiscovery;
 
   static _NativeCancelBridge? _cached;
   static bool _failed = false;
@@ -34,7 +43,11 @@ class _NativeCancelBridge {
       final free = lib.lookupFunction<_FreeNative, _FreeDart>('rlsend_free');
       final cancel = lib
           .lookupFunction<_CancelItemNative, _CancelItemDart>('rlsend_cancel_item');
-      _cached = _NativeCancelBridge._(alloc, free, cancel);
+      final refresh = lib
+          .lookupFunction<_RefreshDiscoveryNative, _RefreshDiscoveryDart>(
+        'rlsend_refresh_discovery',
+      );
+      _cached = _NativeCancelBridge._(alloc, free, cancel, refresh);
       return _cached;
     } catch (_) {
       _failed = true;
@@ -56,6 +69,8 @@ class _NativeCancelBridge {
       _free(ptr, len);
     }
   }
+
+  bool refreshDiscovery() => _refreshDiscovery() == 1;
 }
 
 /// Cancels a single file or folder prefix during an active send transfer
@@ -65,4 +80,12 @@ bool cancelTransferItem(String relPrefix) {
   final bridge = _NativeCancelBridge.load();
   if (bridge == null) return false;
   return bridge.cancelPrefix(relPrefix);
+}
+
+/// Immediately triggers an active LAN discovery probe across all interfaces.
+/// Returns `true` when the discovery engine was notified.
+bool refreshNearbyDevices() {
+  final bridge = _NativeCancelBridge.load();
+  if (bridge == null) return false;
+  return bridge.refreshDiscovery();
 }

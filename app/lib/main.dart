@@ -79,6 +79,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   final Set<String> _cancelledItemKeys = {};
   bool _hadActiveProgress = false;
   bool _refreshInFlight = false;
+  bool _refreshingPeers = false;
 
   // Unified in-app notification state (fades out after delay; sending stays visible until done).
   String? _notifText;
@@ -398,6 +399,17 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String _itemKeyForPath(String path) {
     final name = _basename(path);
     return _isFolderPath(path) ? 'dir:$name' : 'file:$name';
+  }
+
+  Future<void> _refreshNearbyDevices() async {
+    if (_refreshingPeers) return;
+    setState(() => _refreshingPeers = true);
+    refreshNearbyDevices();
+    await Future<void>.delayed(const Duration(milliseconds: 450));
+    await _refresh();
+    await Future<void>.delayed(const Duration(milliseconds: 450));
+    await _refresh();
+    if (mounted) setState(() => _refreshingPeers = false);
   }
 
   void _cancelSingleItem(TransferGroupItem item) {
@@ -1011,35 +1023,64 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         snap.peers.isEmpty
             ? 'Nearby devices'
             : 'Nearby devices (${snap.peers.length})',
-        trailing: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
-          decoration: BoxDecoration(
-            color: RlsendColors.muted(brightness),
-            borderRadius: BorderRadius.circular(999),
-            border: Border.all(color: RlsendColors.border(brightness)),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                snap.peers.isEmpty
-                    ? Icons.radar_rounded
-                    : Icons.wifi_tethering_rounded,
-                size: 13,
-                color: snap.peers.isEmpty
-                    ? RlsendColors.mutedFg(brightness)
-                    : accent,
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            IconButton(
+              tooltip: 'Refresh nearby devices',
+              style: IconButton.styleFrom(
+                minimumSize: const Size(30, 30),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                padding: EdgeInsets.zero,
               ),
-              const SizedBox(width: 5),
-              Text(
-                snap.peers.isEmpty ? 'Scanning' : 'LAN ready',
-                style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w600,
+              onPressed: _refreshingPeers ? null : _refreshNearbyDevices,
+              icon: _refreshingPeers
+                  ? SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: accent,
+                      ),
+                    )
+                  : Icon(
+                      Icons.refresh_rounded,
+                      size: 18,
+                      color: RlsendColors.fg(brightness),
                     ),
+            ),
+            const SizedBox(width: 6),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+              decoration: BoxDecoration(
+                color: RlsendColors.muted(brightness),
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(color: RlsendColors.border(brightness)),
               ),
-            ],
-          ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    snap.peers.isEmpty
+                        ? Icons.radar_rounded
+                        : Icons.wifi_tethering_rounded,
+                    size: 13,
+                    color: snap.peers.isEmpty
+                        ? RlsendColors.mutedFg(brightness)
+                        : accent,
+                  ),
+                  const SizedBox(width: 5),
+                  Text(
+                    snap.peers.isEmpty ? 'Scanning' : 'LAN ready',
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                  ),
+                ],
+              ),
+            ),
+          ],
         ),
       ),
       if (snap.peers.isEmpty)

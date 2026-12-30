@@ -520,8 +520,13 @@ pub fn update_settings(
     };
     save_settings(&eng.settings_path, &new_settings)?;
     *eng.live_out_dir.write().unwrap() = PathBuf::from(&new_settings.out_dir);
+    let updated_name = new_settings.device_name.clone();
     st.settings = new_settings;
     st.last_status = Some("Settings updated".into());
+    drop(st);
+    if let Some(disc) = eng.discovery.lock().unwrap().as_ref() {
+        disc.set_device_name(&updated_name);
+    }
     Ok(())
 }
 
@@ -723,6 +728,16 @@ pub(crate) fn cancel_item_prefix(prefix: &str) -> bool {
             ctrl.cancel_rel_prefix(prefix);
             return true;
         }
+    }
+    false
+}
+
+pub(crate) fn refresh_discovery() -> bool {
+    if let Some(eng) = ENGINE.get()
+        && let Some(disc) = eng.discovery.lock().unwrap().as_ref()
+    {
+        disc.probe_now();
+        return true;
     }
     false
 }

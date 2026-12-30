@@ -41,3 +41,10 @@ pub extern "C" fn rlsend_cancel_item(ptr: *const c_char) -> i32 {
     };
     if api::cancel_item_prefix(prefix) { 1 } else { 0 }
 }
+
+/// Immediately triggers an active LAN discovery probe across all interfaces.
+/// Returns 1 if discovery is active, 0 otherwise.
+#[unsafe(no_mangle)]
+pub extern "C" fn rlsend_refresh_discovery() -> i32 {
+    if api::refresh_discovery() { 1 } else { 0 }
+}

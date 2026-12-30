@@ -2,11 +2,12 @@ use crate::identity::{hex_encode, parse_hex_32};
 use anyhow::{Context, Result, bail};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::UdpSocket;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 pub const MDNS_SERVICE_TYPE: &str = "_rlsend._tcp.local.";
@@ -66,6 +67,25 @@ pub fn local_lan_ips() -> Vec<IpAddr> {
     // Prefer IPv4 first for simplest LAN pairing/QR readability.
     ips.sort_by_key(|ip| if ip.is_ipv4() { 0 } else { 1 });
     ips
+}
+
+fn local_ipv4_addrs() -> Vec<Ipv4Addr> {
+    let Ok(ifaces) = if_addrs::get_if_addrs() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for iface in ifaces {
+        if iface.is_loopback() {
+            continue;
+        }
+        if let if_addrs::IfAddr::V4(v4) = iface.addr
+            && !v4.ip.is_link_local()
+            && !out.contains(&v4.ip)
+        {
+            out.push(v4.ip);
+        }
+    }
+    out
 }
 
 fn subnet_broadcast_addrs() -> Vec<SocketAddr> {
@@ -167,8 +187,37 @@ fn pct_decode(s: &str) -> Result<String> {
 
 pub struct DiscoveryHandle {
     peers: Arc<Mutex<HashMap<String, DiscoveredPeer>>>,
+    device_name: Arc<Mutex<String>>,
+    self_fp_hex: String,
+    transfer_port: u16,
+    announce: bool,
+    probe_notify: Arc<Notify>,
     tasks: Vec<JoinHandle<()>>,
     mdns: Option<ServiceDaemon>,
+}
+
+fn register_mdns_service(
+    daemon: &ServiceDaemon,
+    self_fp_hex: &str,
+    device_name: &str,
+    transfer_port: u16,
+) {
+    let ips = local_lan_ips();
+    let short = &self_fp_hex[..12];
+    let host = format!("rlsend-{short}.local.");
+    let ip_strs: Vec<String> = ips.iter().map(|ip| ip.to_string()).collect();
+    let ip_csv = ip_strs.join(",");
+    let props = [("fp", self_fp_hex), ("name", device_name)];
+    if let Ok(info) = ServiceInfo::new(
+        MDNS_SERVICE_TYPE,
+        &format!("rlsend-{short}"),
+        &host,
+        ip_csv.as_str(),
+        transfer_port,
+        &props[..],
+    ) {
+        let _ = daemon.register(info);
+    }
 }
 
 impl DiscoveryHandle {
@@ -180,14 +229,20 @@ impl DiscoveryHandle {
     ) -> Self {
         let self_fp_hex = hex_encode(&self_fp);
         let peers = Arc::new(Mutex::new(HashMap::new()));
+        let live_name = Arc::new(Mutex::new(device_name.clone()));
+        let probe_notify = Arc::new(Notify::new());
         let mut tasks = Vec::new();
 
         // UDP multicast + broadcast fallback beacon.
         let udp_peers = peers.clone();
-        let udp_name = device_name.clone();
+        let udp_probe = probe_notify.clone();
+        let udp_name = live_name.clone();
         let udp_fp = self_fp_hex.clone();
         tasks.push(tokio::spawn(async move {
-            if let Err(e) = run_udp_discovery(udp_name, udp_fp, transfer_port, announce, udp_peers).await {
+            if let Err(e) =
+                run_udp_discovery(udp_name, udp_fp, transfer_port, announce, udp_peers, udp_probe)
+                    .await
+            {
                 eprintln!("udp discovery stopped: {e:#}");
             }
         }));
@@ -196,22 +251,7 @@ impl DiscoveryHandle {
         let mdns = match ServiceDaemon::new() {
             Ok(daemon) => {
                 if announce {
-                    let ips = local_lan_ips();
-                    let short = &self_fp_hex[..12];
-                    let host = format!("rlsend-{short}.local.");
-                    let ip_strs: Vec<String> = ips.iter().map(|ip| ip.to_string()).collect();
-                    let ip_csv = ip_strs.join(",");
-                    let props = [("fp", self_fp_hex.as_str()), ("name", device_name.as_str())];
-                    if let Ok(info) = ServiceInfo::new(
-                        MDNS_SERVICE_TYPE,
-                        &format!("rlsend-{short}"),
-                        &host,
-                        ip_csv.as_str(),
-                        transfer_port,
-                        &props[..],
-                    ) {
-                        let _ = daemon.register(info);
-                    }
+                    register_mdns_service(&daemon, &self_fp_hex, &device_name, transfer_port);
                 }
                 if let Ok(rx) = daemon.browse(MDNS_SERVICE_TYPE) {
                     let mdns_peers = peers.clone();
@@ -260,7 +300,36 @@ impl DiscoveryHandle {
             }
         };
 
-        Self { peers, tasks, mdns }
+        Self {
+            peers,
+            device_name: live_name,
+            self_fp_hex,
+            transfer_port,
+            announce,
+            probe_notify,
+            tasks,
+            mdns,
+        }
+    }
+
+    /// Update the broadcast device name live for both UDP beacons and mDNS, then re-announce.
+    pub fn set_device_name(&self, new_name: &str) {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        *self.device_name.lock().unwrap() = trimmed.to_string();
+        if self.announce
+            && let Some(daemon) = &self.mdns
+        {
+            register_mdns_service(daemon, &self.self_fp_hex, trimmed, self.transfer_port);
+        }
+        self.probe_now();
+    }
+
+    /// Trigger an immediate active UDP probe + announce across all interfaces.
+    pub fn probe_now(&self) {
+        self.probe_notify.notify_one();
     }
 
     pub fn peers(&self) -> Vec<DiscoveredPeer> {
@@ -306,12 +375,25 @@ fn upsert_peer(map: &Arc<Mutex<HashMap<String, DiscoveredPeer>>>, peer: Discover
     map.lock().unwrap().insert(peer.fingerprint.clone(), peer);
 }
 
+fn encode_beacon(device_name: &Arc<Mutex<String>>, self_fp: &str, transfer_port: u16, kind: Option<&str>) -> Vec<u8> {
+    let name = device_name.lock().unwrap().clone();
+    serde_json::to_vec(&UdpBeacon {
+        app: "rlsend".into(),
+        kind: kind.map(str::to_string),
+        name,
+        port: transfer_port,
+        fp: self_fp.to_string(),
+    })
+    .unwrap_or_default()
+}
+
 async fn run_udp_discovery(
-    device_name: String,
+    device_name: Arc<Mutex<String>>,
     self_fp: String,
     transfer_port: u16,
     announce: bool,
     peers: Arc<Mutex<HashMap<String, DiscoveredPeer>>>,
+    probe_notify: Arc<Notify>,
 ) -> Result<()> {
     let sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, DISCOVERY_PORT))
         .await
@@ -327,30 +409,36 @@ async fn run_udp_discovery(
     let _ = sock.set_broadcast(true);
     let _ = sock.join_multicast_v4(DISCOVERY_MULTICAST_V4, Ipv4Addr::UNSPECIFIED);
 
-    let payload = serde_json::to_vec(&UdpBeacon {
-        app: "rlsend".into(),
-        kind: None,
-        name: device_name.clone(),
-        port: transfer_port,
-        fp: self_fp.clone(),
-    })?;
-    let probe_payload = serde_json::to_vec(&UdpBeacon {
-        app: "rlsend".into(),
-        kind: Some("probe".into()),
-        name: device_name,
-        port: transfer_port,
-        fp: self_fp.clone(),
-    })?;
-    let mcast_addr = SocketAddr::V4(SocketAddrV4::new(DISCOVERY_MULTICAST_V4, DISCOVERY_PORT));
-    let bcast_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, DISCOVERY_PORT));
-    let mut targets = vec![mcast_addr, bcast_addr];
-    for sb in subnet_broadcast_addrs() {
-        if !targets.contains(&sb) {
-            targets.push(sb);
+    // On Windows with multiple adapters (VPN, Hyper-V, WSL, Wi-Fi), joining with
+    // UNSPECIFIED only subscribes the lowest-metric interface. Join every IPv4 LAN interface.
+    let mut joined_ifaces: HashSet<Ipv4Addr> = HashSet::new();
+    for ip in local_ipv4_addrs() {
+        if sock.join_multicast_v4(DISCOVERY_MULTICAST_V4, ip).is_ok() {
+            joined_ifaces.insert(ip);
         }
     }
 
+    let mcast_addr = SocketAddr::V4(SocketAddrV4::new(DISCOVERY_MULTICAST_V4, DISCOVERY_PORT));
+    let bcast_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, DISCOVERY_PORT));
+    let mut targets = vec![mcast_addr, bcast_addr];
+
+    let refresh_targets = |sock: &UdpSocket, targets: &mut Vec<SocketAddr>, joined: &mut HashSet<Ipv4Addr>| {
+        for ip in local_ipv4_addrs() {
+            if !joined.contains(&ip) && sock.join_multicast_v4(DISCOVERY_MULTICAST_V4, ip).is_ok() {
+                joined.insert(ip);
+            }
+        }
+        targets.truncate(2);
+        for sb in subnet_broadcast_addrs() {
+            if !targets.contains(&sb) {
+                targets.push(sb);
+            }
+        }
+    };
+
     // Send an immediate probe so peers answer in ~ms instead of waiting for the next tick.
+    refresh_targets(&sock, &mut targets, &mut joined_ifaces);
+    let probe_payload = encode_beacon(&device_name, &self_fp, transfer_port, Some("probe"));
     for target in &targets {
         let _ = sock.send_to(&probe_payload, *target).await;
     }
@@ -359,16 +447,28 @@ async fn run_udp_discovery(
     let mut buf = [0u8; 2048];
     loop {
         tokio::select! {
-            _ = tick.tick(), if announce => {
-                // Refresh subnet broadcasts periodically in case Wi-Fi changed.
-                targets.truncate(2);
-                for sb in subnet_broadcast_addrs() {
-                    if !targets.contains(&sb) {
-                        targets.push(sb);
+            _ = tick.tick() => {
+                // Periodically probe too so peers reply directly even if this host bound an
+                // ephemeral port or virtual adapters swallowed multicast traffic.
+                refresh_targets(&sock, &mut targets, &mut joined_ifaces);
+                let probe_payload = encode_beacon(&device_name, &self_fp, transfer_port, Some("probe"));
+                let payload = announce.then(|| encode_beacon(&device_name, &self_fp, transfer_port, None));
+                for target in &targets {
+                    let _ = sock.send_to(&probe_payload, *target).await;
+                    if let Some(ref p) = payload {
+                        let _ = sock.send_to(p, *target).await;
                     }
                 }
+            }
+            _ = probe_notify.notified() => {
+                refresh_targets(&sock, &mut targets, &mut joined_ifaces);
+                let probe_payload = encode_beacon(&device_name, &self_fp, transfer_port, Some("probe"));
+                let payload = announce.then(|| encode_beacon(&device_name, &self_fp, transfer_port, None));
                 for target in &targets {
-                    let _ = sock.send_to(&payload, *target).await;
+                    let _ = sock.send_to(&probe_payload, *target).await;
+                    if let Some(ref p) = payload {
+                        let _ = sock.send_to(p, *target).await;
+                    }
                 }
             }
             res = sock.recv_from(&mut buf) => {
@@ -380,6 +480,7 @@ async fn run_udp_discovery(
                 if beacon.kind.as_deref() == Some("probe") {
                     if announce {
                         // Reply directly to the prober so discovery works even when multicast reply is dropped.
+                        let payload = encode_beacon(&device_name, &self_fp, transfer_port, None);
                         let _ = sock.send_to(&payload, src).await;
                     }
                     continue;
@@ -435,5 +536,29 @@ mod tests {
         let probe = r#"{"app":"rlsend","kind":"probe","name":"pc","port":0,"fp":"abcd"}"#;
         let parsed: UdpBeacon = serde_json::from_str(probe).unwrap();
         assert_eq!(parsed.kind.as_deref(), Some("probe"));
+    }
+
+    #[test]
+    fn local_ipv4_and_probe_notify_work() {
+        let ips = local_ipv4_addrs();
+        for ip in ips {
+            assert!(!ip.is_loopback());
+            assert!(!ip.is_link_local());
+        }
+        let notify = Arc::new(Notify::new());
+        notify.notify_one();
+    }
+
+    #[test]
+    fn encode_beacon_uses_live_device_name() {
+        let name = Arc::new(Mutex::new("OldName".to_string()));
+        let b1: UdpBeacon =
+            serde_json::from_slice(&encode_beacon(&name, &"a".repeat(64), 41234, None)).unwrap();
+        assert_eq!(b1.name, "OldName");
+
+        *name.lock().unwrap() = "NewName".to_string();
+        let b2: UdpBeacon =
+            serde_json::from_slice(&encode_beacon(&name, &"a".repeat(64), 41234, None)).unwrap();
+        assert_eq!(b2.name, "NewName");
     }
 }
