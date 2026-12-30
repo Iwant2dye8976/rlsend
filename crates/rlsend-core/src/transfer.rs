@@ -7,17 +7,15 @@ use anyhow::{Context, Result, bail};
 use ring::rand::{SecureRandom, SystemRandom};
 use rlsend_proto::{
     ChunkFrame, ConflictPolicy, DEFAULT_CHUNK_SIZE, Done, FileMeta, FileResume, Frame, Hello,
-    Offer, OfferReply, PROTO_VERSION, Role, compress_ranges, range_contains, read_frame,
-    write_frame,
+    Offer, OfferReply, PROTO_VERSION, ProgressSync, Role, compress_ranges, range_contains,
+    read_frame, write_frame,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
-use tokio::fs::{self, File, OpenOptions};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::fs::{self, OpenOptions};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Semaphore, mpsc, oneshot, watch};
 use tokio_rustls::rustls::pki_types::ServerName;
@@ -37,10 +35,21 @@ const INCOMPRESSIBLE_EXTS: &[&str] = &[
 const STATE_FLUSH_CHUNKS: u32 = 16;
 const STATE_FLUSH_INTERVAL: Duration = Duration::from_millis(500);
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
+const PROGRESS_SYNC_INTERVAL: Duration = Duration::from_millis(250);
+const SPEED_WINDOW: Duration = Duration::from_secs(3);
 const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+const CONTROL_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_CONCURRENT_CONNS: usize = 64;
 const COMPRESS_RETRY_INTERVAL: u32 = 16;
+const TINY_BATCH_THRESHOLD: u32 = 64 * 1024;
+const TINY_BATCH_MAX: usize = 64;
+const BUNDLE_FILE_MAX: u64 = 256 * 1024;
+const BUNDLE_MIN_FILES: usize = 16;
+const BUNDLE_TARGET_BYTES: usize = 2 * 1024 * 1024;
+const BUNDLE_MAX_FILES_PER_FRAME: usize = 512;
+const BUNDLE_TRACKER_ID: u32 = 0;
 
 #[derive(Debug, Clone)]
 pub struct FileProgress {
@@ -99,6 +108,8 @@ struct ProgressTracker {
     paused_total: Duration,
     pause_rx: Option<watch::Receiver<bool>>,
     last_emit: Instant,
+    samples: VecDeque<(Instant, u64)>,
+    remote_sync: Option<ProgressSync>,
     order: Vec<u32>,
     files: HashMap<u32, FileProgress>,
     done_bytes: u64,
@@ -138,6 +149,8 @@ impl ProgressTracker {
             );
         }
         let now = Instant::now();
+        let mut samples = VecDeque::new();
+        samples.push_back((now, done_bytes));
         Self {
             direction,
             peer_name,
@@ -146,6 +159,8 @@ impl ProgressTracker {
             paused_total: Duration::ZERO,
             pause_rx,
             last_emit: now - PROGRESS_EMIT_INTERVAL,
+            samples,
+            remote_sync: None,
             order,
             files,
             done_bytes,
@@ -164,6 +179,9 @@ impl ProgressTracker {
             && let Some(p) = self.paused_at.take()
         {
             self.paused_total += now.duration_since(p);
+            // Reset speed window on resume so post-pause speed reflects current throughput.
+            self.samples.clear();
+            self.samples.push_back((now, self.done_bytes));
         }
     }
 
@@ -176,22 +194,73 @@ impl ProgressTracker {
             .saturating_sub(self.paused_total + current_pause)
     }
 
+    fn rolling_speed(&mut self, now: Instant) -> u64 {
+        let active_elapsed = self.active_elapsed(now);
+        if self.paused_at.is_some() {
+            return 0;
+        }
+        if self
+            .samples
+            .back()
+            .is_none_or(|&(t, _)| now.duration_since(t) >= Duration::from_millis(50))
+        {
+            self.samples.push_back((now, self.done_bytes));
+        }
+        while self.samples.len() > 2
+            && let Some(&(t, _)) = self.samples.front()
+            && now.duration_since(t) > SPEED_WINDOW
+        {
+            self.samples.pop_front();
+        }
+        if let (Some(&(t0, b0)), Some(&(t1, b1))) = (self.samples.front(), self.samples.back()) {
+            let dt = t1.duration_since(t0).as_secs_f64();
+            if dt >= 0.05 && b1 >= b0 {
+                return ((b1 - b0) as f64 / dt) as u64;
+            }
+        }
+        let secs = active_elapsed.as_secs_f64().max(0.001);
+        (self.done_bytes as f64 / secs) as u64
+    }
+
+    fn apply_remote_progress(&mut self, sync: ProgressSync) {
+        self.remote_sync = Some(sync);
+    }
+
+    fn snapshot_sync(&mut self) -> ProgressSync {
+        let now = Instant::now();
+        let bytes_per_sec = self.rolling_speed(now);
+        let remaining = self.total_bytes.saturating_sub(self.done_bytes);
+        let eta_secs = if remaining == 0 {
+            Some(0)
+        } else if bytes_per_sec > 0 {
+            Some(remaining.div_ceil(bytes_per_sec))
+        } else {
+            None
+        };
+        ProgressSync {
+            done_bytes: self.done_bytes.min(self.total_bytes),
+            bytes_per_sec,
+            eta_secs,
+        }
+    }
+
     fn record_chunk(&mut self, file_id: u32, delta_bytes: u64, completed_file: bool) -> bool {
         if self.cancelled.contains(&file_id) {
             return false;
         }
-        let mut just_completed = false;
         if let Some(fp) = self.files.get_mut(&file_id) {
             fp.done_bytes = fp.done_bytes.saturating_add(delta_bytes).min(fp.total_bytes);
             if (completed_file || fp.done_bytes >= fp.total_bytes) && !fp.completed {
                 fp.completed = true;
                 fp.done_bytes = fp.total_bytes;
                 self.done_files += 1;
-                just_completed = true;
             }
         }
         self.done_bytes = self.done_bytes.saturating_add(delta_bytes).min(self.total_bytes);
-        just_completed
+        // Only bypass PROGRESS_EMIT_INTERVAL when the entire transfer finishes; per-file forced
+        // emits cause an O(N^2) event/clone storm when sending 1000+ small files.
+        let total_files = self.order.len().saturating_sub(self.cancelled.len());
+        total_files > 0 && self.done_files >= total_files
     }
 
     fn record_cancelled(&mut self, file_id: u32) -> bool {
@@ -214,15 +283,23 @@ impl ProgressTracker {
             return;
         }
         self.last_emit = now;
-        let secs = self.active_elapsed(now).as_secs_f64().max(0.001);
-        let bytes_per_sec = (self.done_bytes as f64 / secs) as u64;
-        let remaining = self.total_bytes.saturating_sub(self.done_bytes);
-        let eta_secs = if remaining == 0 {
-            Some(0)
-        } else if bytes_per_sec > 0 {
-            Some(remaining.div_ceil(bytes_per_sec))
+        let (done_bytes, bytes_per_sec, eta_secs) = if let Some(ref remote) = self.remote_sync {
+            (
+                remote.done_bytes.min(self.total_bytes),
+                remote.bytes_per_sec,
+                remote.eta_secs,
+            )
         } else {
-            None
+            let bps = self.rolling_speed(now);
+            let remaining = self.total_bytes.saturating_sub(self.done_bytes);
+            let eta = if remaining == 0 {
+                Some(0)
+            } else if bps > 0 {
+                Some(remaining.div_ceil(bps))
+            } else {
+                None
+            };
+            (self.done_bytes, bps, eta)
         };
         let files: Vec<FileProgress> = self
             .order
@@ -232,7 +309,7 @@ impl ProgressTracker {
         let _ = tx.send(EngineEvent::Progress {
             direction: self.direction.clone(),
             peer_name: self.peer_name.clone(),
-            done_bytes: self.done_bytes,
+            done_bytes,
             total_bytes: self.total_bytes,
             done_files: self.done_files,
             total_files: self.order.len().saturating_sub(self.cancelled.len()),
@@ -413,8 +490,10 @@ struct FileRecvState {
     mtime_secs: i64,
     total_chunks: u32,
     overwrite: bool,
-    file: Option<File>,
+    state_written: bool,
+    file: Option<Arc<std::fs::File>>,
     completed: HashSet<u32>,
+    in_flight: HashSet<u32>,
     dirty_chunks: u32,
     last_persist: Instant,
     finalized: bool,
@@ -425,9 +504,25 @@ struct ActiveSession {
     peer_fp: [u8; 32],
     token: String,
     chunk_size: u32,
+    out_dir: PathBuf,
+    policy: ConflictPolicy,
+    bundle_files_expected: u64,
+    bundle_files_done: std::sync::atomic::AtomicU64,
+    bundle_dirs: std::sync::Mutex<(HashSet<PathBuf>, HashSet<PathBuf>)>,
     files: HashMap<u32, Arc<Mutex<FileRecvState>>>,
     progress: Option<Arc<Mutex<ProgressTracker>>>,
     events: Option<mpsc::UnboundedSender<EngineEvent>>,
+    last_activity: std::sync::Mutex<Instant>,
+}
+
+impl ActiveSession {
+    fn touch(&self) {
+        *self.last_activity.lock().unwrap() = Instant::now();
+    }
+
+    fn idle_elapsed(&self) -> Duration {
+        self.last_activity.lock().unwrap().elapsed()
+    }
 }
 
 type SessionMap = Arc<Mutex<HashMap<String, Arc<ActiveSession>>>>;
@@ -447,13 +542,63 @@ impl Drop for PartReservationGuard {
     }
 }
 
-async fn read_frame_timed<R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> std::io::Result<Frame> {
-    match tokio::time::timeout(FRAME_READ_TIMEOUT, read_frame(r)).await {
+async fn read_frame_with_timeout<R: tokio::io::AsyncRead + Unpin>(
+    r: &mut R,
+    timeout: Duration,
+) -> std::io::Result<Frame> {
+    match tokio::time::timeout(timeout, read_frame(r)).await {
         Ok(res) => res,
         Err(_) => Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
             "timed out waiting for frame",
         )),
+    }
+}
+
+async fn read_frame_timed<R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> std::io::Result<Frame> {
+    read_frame_with_timeout(r, FRAME_READ_TIMEOUT).await
+}
+
+/// Wait for the sender's final control frame while keeping the session alive as long as
+/// any worker stream is still making progress, and optionally streaming receiver progress back.
+async fn wait_control_done<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    session: &ActiveSession,
+    send_progress: bool,
+) -> std::io::Result<Frame> {
+    let mut sync_tick = tokio::time::interval(PROGRESS_SYNC_INTERVAL);
+    sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Consume the immediate first tick so we don't send an empty 0-byte frame right away.
+    sync_tick.tick().await;
+    loop {
+        if send_progress && session.progress.is_some() {
+            tokio::select! {
+                res = read_frame(stream) => return res,
+                _ = sync_tick.tick() => {
+                    if session.idle_elapsed() >= SESSION_IDLE_TIMEOUT {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "timed out waiting for transfer activity",
+                        ));
+                    }
+                    if let Some(ref tracker) = session.progress {
+                        let sync = tracker.lock().await.snapshot_sync();
+                        let _ = write_frame(stream, &Frame::Progress(sync)).await;
+                    }
+                }
+            }
+        } else {
+            match tokio::time::timeout(CONTROL_POLL_INTERVAL, read_frame(stream)).await {
+                Ok(res) => return res,
+                Err(_) if session.idle_elapsed() < SESSION_IDLE_TIMEOUT => continue,
+                Err(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "timed out waiting for transfer activity",
+                    ));
+                }
+            }
+        }
     }
 }
 
@@ -463,13 +608,13 @@ async fn atomic_replace_async(tmp: PathBuf, dest: PathBuf) -> Result<()> {
         .context("atomic replace task failed")?
 }
 
-fn check_no_symlink_file(path: &Path) -> Result<()> {
+fn check_no_symlink_exists(path: &Path) -> Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
             bail!("symlink rejected in destination path: {}", path.display());
         }
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),
     }
 }
@@ -543,9 +688,8 @@ fn suffix_path(base: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn mtime_secs(path: &Path) -> i64 {
-    std::fs::metadata(path)
-        .and_then(|m| m.modified())
+fn mtime_from_meta(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_secs() as i64)
@@ -577,7 +721,7 @@ pub fn collect_files(inputs: &[PathBuf]) -> Result<Vec<(FileMeta, PathBuf)>> {
                     id: next_id,
                     rel_path: name,
                     size: meta.len(),
-                    mtime_secs: mtime_secs(input),
+                    mtime_secs: mtime_from_meta(&meta),
                 },
                 input.clone(),
             ));
@@ -612,7 +756,7 @@ pub fn collect_files(inputs: &[PathBuf]) -> Result<Vec<(FileMeta, PathBuf)>> {
                                 id: next_id,
                                 rel_path: rel,
                                 size: em.len(),
-                                mtime_secs: mtime_secs(&p),
+                                mtime_secs: mtime_from_meta(&em),
                             },
                             p,
                         ));
@@ -673,7 +817,10 @@ pub async fn send_text(
 pub async fn send_files(id: &DeviceIdentity, opts: SendOptions) -> Result<SendStats> {
     let started = std::time::Instant::now();
     let chunk_size = opts.chunk_size.clamp(1024, MAX_CHUNK_SIZE);
-    let items = collect_files(&opts.paths)?;
+    let paths_for_scan = opts.paths.clone();
+    let items = tokio::task::spawn_blocking(move || collect_files(&paths_for_scan))
+        .await
+        .context("collect_files task failed")??;
     if items.is_empty() {
         bail!("no files found to send");
     }
@@ -692,13 +839,34 @@ pub async fn send_files(id: &DeviceIdentity, opts: SendOptions) -> Result<SendSt
     )
     .await?;
 
-    let metas: Vec<FileMeta> = items.iter().map(|(m, _)| m.clone()).collect();
+    // Partition small files into a streaming bundle when there are many of them so Offer JSON
+    // stays tiny (even for 100k+ files) and receiver skips .rlsend.part + rename churn.
+    let small_count = items.iter().filter(|(m, _)| m.size <= BUNDLE_FILE_MAX).count();
+    let use_bundle_offer = small_count >= BUNDLE_MIN_FILES;
+    let (large_items, bundle_items): (Vec<(FileMeta, PathBuf)>, Vec<(FileMeta, PathBuf)>) =
+        if use_bundle_offer {
+            items
+                .into_iter()
+                .partition(|(m, _)| m.size > BUNDLE_FILE_MAX)
+        } else {
+            (items, Vec::new())
+        };
+    let bundle_file_count = bundle_items.len() as u64;
+    let bundle_total_bytes: u64 = bundle_items.iter().map(|(m, _)| m.size).sum();
+    let total_file_count = large_items.len() + bundle_items.len();
+
+    let metas: Vec<FileMeta> = large_items.iter().map(|(m, _)| m.clone()).collect();
     write_frame(
         &mut ctrl,
         &Frame::Offer(Offer {
             files: metas,
             chunk_size,
             conflict: opts.conflict,
+            progress_sync: true,
+            chunk_batch: true,
+            bundle_stream: !bundle_items.is_empty(),
+            bundle_files: bundle_file_count,
+            bundle_bytes: bundle_total_bytes,
         }),
     )
     .await?;
@@ -714,6 +882,10 @@ pub async fn send_files(id: &DeviceIdentity, opts: SendOptions) -> Result<SendSt
             reply.reason.unwrap_or_else(|| "declined".into())
         );
     }
+    let use_batch = reply.chunk_batch;
+    if !bundle_items.is_empty() && !reply.bundle_stream {
+        bail!("receiver does not support streaming bundles (please update receiver)");
+    }
     let session_token = reply
         .session_token
         .context("missing session_token in OfferReply")?;
@@ -723,15 +895,16 @@ pub async fn send_files(id: &DeviceIdentity, opts: SendOptions) -> Result<SendSt
 
     let mut queue = VecDeque::new();
     let mut stats = SendStats {
-        files: items.len(),
+        files: total_file_count,
         ..Default::default()
     };
-    let mut tracker_entries = Vec::with_capacity(items.len());
+    let mut tracker_entries = Vec::with_capacity(large_items.len() + usize::from(!bundle_items.is_empty()));
     let mut remaining_chunks_per_file: HashMap<u32, usize> = HashMap::new();
-    let mut file_rel_paths: HashMap<u32, String> = HashMap::with_capacity(items.len());
-    let mut file_raw_bytes: HashMap<u32, u64> = HashMap::with_capacity(items.len());
+    let mut file_total_chunks: HashMap<u32, u32> = HashMap::with_capacity(large_items.len());
+    let mut file_rel_paths: HashMap<u32, String> = HashMap::with_capacity(large_items.len());
+    let mut file_raw_bytes: HashMap<u32, u64> = HashMap::with_capacity(large_items.len());
 
-    for (meta, path) in &items {
+    for (meta, path) in &large_items {
         file_rel_paths.insert(meta.id, meta.rel_path.clone());
         let resume = resume_map.get(&meta.id);
         if resume.map(|r| r.skip).unwrap_or(false) {
@@ -742,6 +915,7 @@ pub async fn send_files(id: &DeviceIdentity, opts: SendOptions) -> Result<SendSt
             .map(|r| r.completed_ranges.as_slice())
             .unwrap_or(&[]);
         let n = total_chunks(meta.size, chunk_size);
+        file_total_chunks.insert(meta.id, n);
         let mut file_remaining = 0usize;
         let mut queued_for_file = 0u64;
         for idx in 0..n {
@@ -759,23 +933,134 @@ pub async fn send_files(id: &DeviceIdentity, opts: SendOptions) -> Result<SendSt
         remaining_chunks_per_file.insert(meta.id, file_remaining);
         tracker_entries.push((meta.id, meta.rel_path.clone(), meta.size, file_remaining == 0));
     }
+    if !bundle_items.is_empty() {
+        stats.bytes_raw += bundle_total_bytes;
+        tracker_entries.push((
+            BUNDLE_TRACKER_ID,
+            format!("{bundle_file_count} files (bundled)"),
+            bundle_total_bytes,
+            false,
+        ));
+    }
 
     let mut cancelled_count = 0usize;
     let mut cancelled_raw_bytes = 0u64;
+    let tracker = opts.events.as_ref().map(|tx| {
+        let pause_rx = opts.control.as_ref().map(|c| c.pause_tx.subscribe());
+        let mut t = ProgressTracker::new(
+            TransferDirection::Send,
+            opts.addr.clone(),
+            tracker_entries,
+            pause_rx,
+        );
+        t.maybe_emit(tx, true);
+        Arc::new(Mutex::new(t))
+    });
+    let (mut ctrl_r, mut ctrl_w) = tokio::io::split(ctrl);
+    let ctrl_tracker = tracker.clone();
+    let ctrl_events = opts.events.clone();
+    let ctrl_reader = tokio::spawn(async move {
+        loop {
+            match read_frame(&mut ctrl_r).await {
+                Ok(Frame::Progress(sync)) => {
+                    if let (Some(tx), Some(tr)) = (&ctrl_events, &ctrl_tracker) {
+                        let mut t = tr.lock().await;
+                        t.apply_remote_progress(sync);
+                        t.maybe_emit(tx, false);
+                    }
+                }
+                other => return other,
+            }
+        }
+    });
+    if !bundle_items.is_empty() {
+        let bundle_groups = pack_bundle_groups(bundle_items);
+        let b_worker_count = opts.streams.max(1).min(bundle_groups.len());
+        let b_queue = Arc::new(Mutex::new(VecDeque::from(bundle_groups)));
+        let b_remaining = Arc::new(std::sync::atomic::AtomicUsize::new(
+            bundle_file_count as usize,
+        ));
+        let limiter = opts
+            .max_bytes_per_sec
+            .filter(|&v| v > 0)
+            .map(|v| Arc::new(RateLimiter::new(v)));
+        let mut b_handles = Vec::with_capacity(b_worker_count);
+        for _ in 0..b_worker_count {
+            let id = id.clone();
+            let addr = opts.addr.clone();
+            let dev = opts.device_name.clone();
+            let token = session_token.clone();
+            let b_queue = b_queue.clone();
+            let b_remaining = b_remaining.clone();
+            let compress = opts.compress;
+            let limiter = limiter.clone();
+            let control = opts.control.clone();
+            let events = opts.events.clone();
+            let tracker = tracker.clone();
+            b_handles.push(tokio::spawn(async move {
+                let (mut ws, _) = connect_tls(&addr, &id, Some(peer_fp)).await?;
+                write_frame(
+                    &mut ws,
+                    &Frame::Hello(Hello {
+                        version: PROTO_VERSION,
+                        device_name: dev,
+                        role: Role::Worker,
+                        session_token: Some(token),
+                    }),
+                )
+                .await?;
+                let mut bytes_sent = 0u64;
+                loop {
+                    if let Some(ctrl) = &control {
+                        ctrl.wait_gate().await?;
+                    }
+                    let Some(group) = b_queue.lock().await.pop_front() else {
+                        break;
+                    };
+                    let group_count = group.len();
+                    let (frame, raw_bytes_in_group) = tokio::task::spawn_blocking(move || {
+                        encode_bundle_frame(group, compress)
+                    })
+                    .await
+                    .context("bundle pack task failed")??;
+                    if let Some(lim) = &limiter {
+                        lim.acquire(frame.data.len() as u64).await;
+                    }
+                    bytes_sent += frame.data.len() as u64;
+                    write_frame(&mut ws, &Frame::Bundle(frame)).await?;
+                    let prev = b_remaining.fetch_sub(group_count, std::sync::atomic::Ordering::AcqRel);
+                    let done = prev <= group_count;
+                    if let (Some(tx), Some(tracker)) = (&events, &tracker) {
+                        let mut t = tracker.lock().await;
+                        let force = t.record_chunk(BUNDLE_TRACKER_ID, raw_bytes_in_group, done);
+                        t.maybe_emit(tx, force);
+                    }
+                }
+                write_frame(
+                    &mut ws,
+                    &Frame::Done(Done {
+                        ok: true,
+                        message: None,
+                    }),
+                )
+                .await?;
+                match read_frame(&mut ws).await? {
+                    Frame::Done(d) if d.ok => Ok::<u64, anyhow::Error>(bytes_sent),
+                    Frame::Done(d) => bail!("bundle worker failed: {}", d.message.unwrap_or_default()),
+                    Frame::Error(e) => bail!("bundle worker error: {e}"),
+                    other => bail!("unexpected bundle worker reply: {other:?}"),
+                }
+            }));
+        }
+        for h in b_handles {
+            stats.bytes_sent += h.await.context("bundle worker panicked")??;
+        }
+    }
+
     if !queue.is_empty() {
         let worker_count = opts.streams.max(1).min(queue.len());
-        let pause_rx = opts.control.as_ref().map(|c| c.pause_tx.subscribe());
-        let tracker = opts.events.as_ref().map(|tx| {
-            let mut t = ProgressTracker::new(
-                TransferDirection::Send,
-                opts.addr.clone(),
-                tracker_entries,
-                pause_rx,
-            );
-            t.maybe_emit(tx, true);
-            Arc::new(Mutex::new(t))
-        });
         let remaining_chunks = Arc::new(Mutex::new(remaining_chunks_per_file));
+        let file_total_chunks = Arc::new(file_total_chunks);
         let queue = Arc::new(Mutex::new(queue));
         let file_rel_paths = Arc::new(file_rel_paths);
         let notified_cancelled = Arc::new(Mutex::new(HashSet::<u32>::new()));
@@ -800,6 +1085,7 @@ pub async fn send_files(id: &DeviceIdentity, opts: SendOptions) -> Result<SendSt
             let events = events.clone();
             let tracker = tracker.clone();
             let remaining_chunks = remaining_chunks.clone();
+            let file_total_chunks = file_total_chunks.clone();
             handles.push(tokio::spawn(async move {
                 // Pin worker connections to the exact control peer certificate fingerprint.
                 let (mut ws, _) = connect_tls(&addr, &id, Some(peer_fp)).await?;
@@ -814,111 +1100,196 @@ pub async fn send_files(id: &DeviceIdentity, opts: SendOptions) -> Result<SendSt
                 )
                 .await?;
                 let mut bytes_sent = 0u64;
-                let mut open_files: HashMap<u32, File> = HashMap::new();
+                let mut open_files: HashMap<u32, Arc<std::fs::File>> = HashMap::new();
                 let mut compress_backoff: HashMap<u32, u32> = HashMap::new();
                 loop {
                     if let Some(ctrl) = &control {
                         ctrl.wait_gate().await?;
                     }
-                    let job = queue.lock().await.pop_front();
-                    let Some((file_id, path, chunk_idx, raw_len)) = job else {
-                        break;
-                    };
-                    let rel = file_rel_paths
-                        .get(&file_id)
-                        .map(|s| s.as_str())
-                        .unwrap_or("");
-                    if control
-                        .as_ref()
-                        .is_some_and(|c| c.is_file_cancelled(file_id, rel))
+                    let mut batch = Vec::with_capacity(TINY_BATCH_MAX);
                     {
-                        if notified_cancelled.lock().await.insert(file_id) {
-                            write_frame(&mut ws, &Frame::CancelFile(file_id)).await?;
-                            if let (Some(tx), Some(tracker)) = (&events, &tracker) {
-                                let mut t = tracker.lock().await;
-                                if t.record_cancelled(file_id) {
-                                    t.maybe_emit(tx, true);
-                                }
+                        let mut q = queue.lock().await;
+                        let Some(first) = q.pop_front() else {
+                            break;
+                        };
+                        let is_tiny = first.3 <= TINY_BATCH_THRESHOLD;
+                        batch.push(first);
+                        if is_tiny {
+                            while batch.len() < TINY_BATCH_MAX
+                                && q.front().is_some_and(|j| j.3 <= TINY_BATCH_THRESHOLD)
+                            {
+                                batch.push(q.pop_front().unwrap());
                             }
                         }
-                        if let Some(rem) = remaining_chunks.lock().await.get_mut(&file_id) {
-                            *rem = rem.saturating_sub(1);
+                    }
+
+                    // Filter out cancelled files up front before spawning blocking I/O.
+                    let mut active_jobs = Vec::with_capacity(batch.len());
+                    for (file_id, path, chunk_idx, raw_len) in batch {
+                        let rel = file_rel_paths
+                            .get(&file_id)
+                            .map(|s| s.as_str())
+                            .unwrap_or("");
+                        if control
+                            .as_ref()
+                            .is_some_and(|c| c.is_file_cancelled(file_id, rel))
+                        {
+                            if notified_cancelled.lock().await.insert(file_id) {
+                                write_frame(&mut ws, &Frame::CancelFile(file_id)).await?;
+                                if let (Some(tx), Some(tracker)) = (&events, &tracker) {
+                                    let mut t = tracker.lock().await;
+                                    if t.record_cancelled(file_id) {
+                                        t.maybe_emit(tx, true);
+                                    }
+                                }
+                            }
+                            if let Some(rem) = remaining_chunks.lock().await.get_mut(&file_id) {
+                                *rem = rem.saturating_sub(1);
+                            }
+                            continue;
                         }
+                        let skip_attempt = match compress_backoff.get_mut(&file_id) {
+                            Some(rem) if *rem > 0 => {
+                                *rem -= 1;
+                                true
+                            }
+                            _ => false,
+                        };
+                        let try_compress = compress && !is_incompressible(&path) && !skip_attempt;
+                        let cached_file = open_files.get(&file_id).cloned();
+                        let offset = chunk_idx as u64 * chunk_size as u64;
+                        active_jobs.push((
+                            file_id,
+                            path,
+                            chunk_idx,
+                            raw_len,
+                            offset,
+                            try_compress,
+                            cached_file,
+                        ));
+                    }
+                    if active_jobs.is_empty() {
                         continue;
                     }
-                    let f = match open_files.get_mut(&file_id) {
-                        Some(existing) => existing,
-                        None => {
-                            let mut opened = File::open(&path)
-                                .await
-                                .with_context(|| format!("open {}", path.display()))?;
-                            opened.set_max_buf_size(chunk_size as usize);
-                            open_files.entry(file_id).or_insert(opened)
-                        }
-                    };
-                    f.seek(SeekFrom::Start(chunk_idx as u64 * chunk_size as u64))
-                        .await?;
-                    let mut raw = vec![0u8; raw_len as usize];
-                    f.read_exact(&mut raw).await?;
-                    let skip_attempt = match compress_backoff.get_mut(&file_id) {
-                        Some(rem) if *rem > 0 => {
-                            *rem -= 1;
-                            true
-                        }
-                        _ => false,
-                    };
-                    let try_compress = compress && !is_incompressible(&path) && !skip_attempt;
-                    // Offload CPU-heavy hashing and compression so Tokio async workers stay free for discovery & UI.
-                    let (hash, data, compressed, stop_compress) =
-                        tokio::task::spawn_blocking(move || {
+
+                    // Read, hash, and optionally compress the entire batch in one blocking call
+                    // to avoid Tokio's internal file buffer copy and per-file thread-pool hops.
+                    let results = tokio::task::spawn_blocking(move || -> Result<Vec<_>> {
+                        let mut out = Vec::with_capacity(active_jobs.len());
+                        for (file_id, open_path, chunk_idx, raw_len, offset, try_compress, cached_file)
+                            in active_jobs
+                        {
+                            let f = match cached_file {
+                                Some(existing) => existing,
+                                None => Arc::new(
+                                    std::fs::File::open(&open_path)
+                                        .with_context(|| format!("open {}", open_path.display()))?,
+                                ),
+                            };
+                            let mut raw = vec![0u8; raw_len as usize];
+                            read_exact_at(&f, &mut raw, offset)
+                                .with_context(|| format!("read {}", open_path.display()))?;
                             let hash = *blake3::hash(&raw).as_bytes();
-                            if try_compress {
+                            let (data, compressed, stop_compress) = if try_compress {
                                 match zstd::bulk::compress(&raw, 1) {
-                                    Ok(z) if z.len() < raw.len() * 19 / 20 => {
-                                        (hash, z, true, false)
-                                    }
-                                    _ => (hash, raw, false, true),
+                                    Ok(z) if z.len() < raw.len() * 19 / 20 => (z, true, false),
+                                    _ => (raw, false, true),
                                 }
                             } else {
-                                (hash, raw, false, false)
-                            }
-                        })
-                        .await
-                        .context("chunk hash/compress task failed")?;
-                    if stop_compress {
-                        // Back off for several chunks on incompressible data, then retry for mixed files.
-                        compress_backoff.insert(file_id, COMPRESS_RETRY_INTERVAL - 1);
-                    } else if try_compress {
-                        compress_backoff.remove(&file_id);
-                    }
-                    if let Some(lim) = &limiter {
-                        lim.acquire(data.len() as u64).await;
-                    }
-                    bytes_sent += data.len() as u64;
-                    write_frame(
-                        &mut ws,
-                        &Frame::Chunk(ChunkFrame {
+                                (raw, false, false)
+                            };
+                            out.push((
+                                file_id,
+                                chunk_idx,
+                                raw_len,
+                                f,
+                                hash,
+                                data,
+                                compressed,
+                                try_compress,
+                                stop_compress,
+                            ));
+                        }
+                        Ok(out)
+                    })
+                    .await
+                    .context("chunk read/hash/compress task failed")??;
+
+                    let mut done_updates = Vec::with_capacity(results.len());
+                    let mut out_chunks = Vec::with_capacity(if use_batch { results.len() } else { 0 });
+                    for (
+                        file_id,
+                        chunk_idx,
+                        raw_len,
+                        opened_file,
+                        hash,
+                        data,
+                        compressed,
+                        try_compress,
+                        stop_compress,
+                    ) in results
+                    {
+                        // Only cache multi-chunk files so exact-chunk-size single-chunk files don't leak FDs.
+                        if file_total_chunks.get(&file_id).copied().unwrap_or(0) > 1 {
+                            open_files.entry(file_id).or_insert(opened_file);
+                        }
+                        if stop_compress {
+                            compress_backoff.insert(file_id, COMPRESS_RETRY_INTERVAL - 1);
+                        } else if try_compress {
+                            compress_backoff.remove(&file_id);
+                        }
+                        if let Some(lim) = &limiter {
+                            lim.acquire(data.len() as u64).await;
+                        }
+                        bytes_sent += data.len() as u64;
+                        let cf = ChunkFrame {
                             file_id,
                             chunk_idx,
                             raw_len,
                             compressed,
                             hash,
                             data,
-                        }),
-                    )
-                    .await?;
-                    let file_done = {
-                        let mut map = remaining_chunks.lock().await;
-                        if let Some(rem) = map.get_mut(&file_id) {
-                            *rem = rem.saturating_sub(1);
-                            *rem == 0
+                        };
+                        if use_batch {
+                            out_chunks.push(cf);
                         } else {
-                            false
+                            write_frame(&mut ws, &Frame::Chunk(cf)).await?;
                         }
-                    };
+                        done_updates.push((file_id, raw_len));
+                    }
+                    if use_batch && !out_chunks.is_empty() {
+                        if out_chunks.len() == 1 {
+                            write_frame(&mut ws, &Frame::Chunk(out_chunks.pop().unwrap())).await?;
+                        } else {
+                            write_frame(&mut ws, &Frame::ChunkBatch(out_chunks)).await?;
+                        }
+                    }
+                    let mut finished_flags = Vec::with_capacity(done_updates.len());
+                    {
+                        let mut map = remaining_chunks.lock().await;
+                        for &(file_id, _) in &done_updates {
+                            let file_done = if let Some(rem) = map.get_mut(&file_id) {
+                                *rem = rem.saturating_sub(1);
+                                *rem == 0
+                            } else {
+                                false
+                            };
+                            if file_done {
+                                open_files.remove(&file_id);
+                            }
+                            finished_flags.push(file_done);
+                        }
+                    }
                     if let (Some(tx), Some(tracker)) = (&events, &tracker) {
                         let mut t = tracker.lock().await;
-                        let force = t.record_chunk(file_id, raw_len as u64, file_done);
+                        let mut force = false;
+                        for (&(file_id, raw_len), file_done) in
+                            done_updates.iter().zip(finished_flags.into_iter())
+                        {
+                            if t.record_chunk(file_id, raw_len as u64, file_done) {
+                                force = true;
+                            }
+                        }
                         t.maybe_emit(tx, force);
                     }
                 }
@@ -952,14 +1323,14 @@ pub async fn send_files(id: &DeviceIdentity, opts: SendOptions) -> Result<SendSt
     }
 
     write_frame(
-        &mut ctrl,
+        &mut ctrl_w,
         &Frame::Done(Done {
             ok: true,
             message: None,
         }),
     )
     .await?;
-    match read_frame(&mut ctrl).await? {
+    match ctrl_reader.await.context("control reader panicked")?? {
         Frame::Done(d) if d.ok => {
             stats.elapsed = started.elapsed();
             if let Some(tx) = &opts.events {
@@ -1137,9 +1508,21 @@ async fn handle_control(
                 write_frame(&mut stream, &Frame::Error(msg.clone())).await?;
                 bail!(msg);
             }
-            let file_names: Vec<String> = offer.files.iter().map(|f| f.rel_path.clone()).collect();
-            let offer_bytes: u64 = offer.files.iter().map(|f| f.size).sum();
-            let offer_count = offer.files.len();
+            let file_names: Vec<String> = {
+                let mut names: Vec<String> =
+                    offer.files.iter().map(|f| f.rel_path.clone()).collect();
+                if offer.bundle_files > 0 {
+                    names.push(format!("{} small files (bundled)", offer.bundle_files));
+                }
+                names
+            };
+            let offer_bytes: u64 = offer
+                .files
+                .iter()
+                .map(|f| f.size)
+                .sum::<u64>()
+                .saturating_add(offer.bundle_bytes);
+            let offer_count = offer.files.len() + offer.bundle_files as usize;
             if !confirm_accept(
                 &opts,
                 &peer_name,
@@ -1158,6 +1541,8 @@ async fn handle_control(
                         reason: Some("rejected by user".into()),
                         session_token: None,
                         resume: Vec::new(),
+                        chunk_batch: false,
+                        bundle_stream: false,
                     }),
                 )
                 .await?;
@@ -1179,6 +1564,8 @@ async fn handle_control(
             let mut recv_tracker_entries = Vec::with_capacity(offer.files.len());
             let mut seen_ids = HashSet::with_capacity(offer.files.len());
             let mut seen_final_paths = HashSet::with_capacity(offer.files.len());
+            let mut verified_dirs: HashSet<PathBuf> = HashSet::new();
+            let mut fresh_dirs: HashSet<PathBuf> = HashSet::new();
             let mut reserved_guard = PartReservationGuard {
                 active_parts: active_parts.clone(),
                 paths: Vec::new(),
@@ -1192,18 +1579,43 @@ async fn handle_control(
                 }
                 let rel = sanitize_rel_path(&meta.rel_path)
                     .with_context(|| format!("rejected unsafe path {:?}", meta.rel_path))?;
-                if let Err(e) = ensure_no_symlink_under(&out_dir, &rel) {
-                    let msg = format!("{e:#}");
-                    let _ = write_frame(&mut stream, &Frame::Error(msg.clone())).await;
-                    bail!(msg);
-                }
                 let mut final_path = out_dir.join(&rel);
-                if let Some(parent) = final_path.parent() {
-                    fs::create_dir_all(parent).await?;
-                }
+                let parent_is_fresh = if let Some(parent) = final_path.parent() {
+                    if !verified_dirs.contains(parent) {
+                        if let Some(rel_parent) = rel.parent()
+                            && !rel_parent.as_os_str().is_empty()
+                            && let Err(e) = ensure_no_symlink_under(&out_dir, rel_parent)
+                        {
+                            let msg = format!("{e:#}");
+                            let _ = write_frame(&mut stream, &Frame::Error(msg.clone())).await;
+                            bail!(msg);
+                        }
+                        if !parent.exists() {
+                            fs::create_dir_all(parent).await?;
+                            fresh_dirs.insert(parent.to_path_buf());
+                        }
+                        verified_dirs.insert(parent.to_path_buf());
+                    }
+                    fresh_dirs.contains(parent)
+                } else {
+                    false
+                };
+
+                let final_exists = if parent_is_fresh {
+                    false
+                } else {
+                    match check_no_symlink_exists(&final_path) {
+                        Ok(exists) => exists,
+                        Err(e) => {
+                            let msg = format!("{e:#}");
+                            let _ = write_frame(&mut stream, &Frame::Error(msg.clone())).await;
+                            bail!(msg);
+                        }
+                    }
+                };
 
                 let mut overwrite = false;
-                let conflict_exists = final_path.exists()
+                let conflict_exists = final_exists
                     || seen_final_paths.contains(&final_path)
                     || active_parts
                         .lock()
@@ -1247,13 +1659,22 @@ async fn handle_control(
 
                 let part_path = suffix_path(&final_path, PART_SUFFIX);
                 let state_path = suffix_path(&final_path, STATE_SUFFIX);
-                if let Err(e) = check_no_symlink_file(&part_path)
-                    .and_then(|_| check_no_symlink_file(&state_path))
-                {
-                    let msg = format!("{e:#}");
-                    let _ = write_frame(&mut stream, &Frame::Error(msg.clone())).await;
-                    bail!(msg);
-                }
+                let (part_exists, state_exists) = if parent_is_fresh {
+                    (false, false)
+                } else {
+                    let pair = check_no_symlink_exists(&part_path).and_then(|pe| {
+                        let se = check_no_symlink_exists(&state_path)?;
+                        Ok((pe, se))
+                    });
+                    match pair {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let msg = format!("{e:#}");
+                            let _ = write_frame(&mut stream, &Frame::Error(msg.clone())).await;
+                            bail!(msg);
+                        }
+                    }
+                };
 
                 let n_chunks = total_chunks(meta.size, offer.chunk_size);
                 if n_chunks == 0 {
@@ -1284,7 +1705,9 @@ async fn handle_control(
                 }
                 reserved_guard.paths.push(part_path.clone());
                 let mut completed = HashSet::new();
-                if part_path.exists() && state_path.exists() {
+                let mut state_written = false;
+                if part_exists && state_exists {
+                    state_written = true;
                     if let Ok(bytes) = fs::read(&state_path).await
                         && let Ok(st) = serde_json::from_slice::<ResumeState>(&bytes)
                         && st.size == meta.size
@@ -1298,13 +1721,28 @@ async fn handle_control(
                     }
                 }
 
-                let mut file = OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .read(true)
-                    .open(&part_path)
-                    .await?;
-                file.set_max_buf_size(offer.chunk_size as usize);
+                let file = if n_chunks > 1 || !completed.is_empty() {
+                    let part_for_open = part_path.clone();
+                    let prealloc_size = completed.is_empty().then_some(meta.size);
+                    let std_file = tokio::task::spawn_blocking(move || -> Result<_> {
+                        let f = std::fs::OpenOptions::new()
+                            .create(true)
+                            .write(true)
+                            .read(true)
+                            .open(&part_for_open)?;
+                        if let Some(size) = prealloc_size {
+                            // Preallocate once so out-of-order parallel chunk writes don't trigger sparse zero-fill.
+                            let _ = f.set_len(size);
+                        }
+                        Ok(f)
+                    })
+                    .await
+                    .context("open part file task failed")??;
+                    Some(Arc::new(std_file))
+                } else {
+                    // Single-chunk files open, write, and finalize lazily to avoid EMFILE on huge folders.
+                    None
+                };
                 let ranges = compress_ranges(completed.iter().copied().collect());
                 let already_done = completed.len() as u32 == n_chunks;
                 let mut state = FileRecvState {
@@ -1315,8 +1753,10 @@ async fn handle_control(
                     mtime_secs: meta.mtime_secs,
                     total_chunks: n_chunks,
                     overwrite,
-                    file: Some(file),
+                    state_written,
+                    file,
                     completed,
+                    in_flight: HashSet::new(),
                     dirty_chunks: 0,
                     last_persist: Instant::now(),
                     finalized: false,
@@ -1341,6 +1781,14 @@ async fn handle_control(
                 file_states.insert(meta.id, Arc::new(Mutex::new(state)));
             }
 
+            if offer.bundle_files > 0 {
+                recv_tracker_entries.push((
+                    BUNDLE_TRACKER_ID,
+                    format!("{} files (bundled)", offer.bundle_files),
+                    offer.bundle_bytes,
+                    false,
+                ));
+            }
             let progress = opts.events.as_ref().map(|tx| {
                 let mut t = ProgressTracker::new(
                     TransferDirection::Receive,
@@ -1357,9 +1805,15 @@ async fn handle_control(
                 peer_fp,
                 token: token.clone(),
                 chunk_size: offer.chunk_size,
+                out_dir: out_dir.clone(),
+                policy,
+                bundle_files_expected: offer.bundle_files,
+                bundle_files_done: std::sync::atomic::AtomicU64::new(0),
+                bundle_dirs: std::sync::Mutex::new((verified_dirs, fresh_dirs)),
                 files: file_states,
                 progress,
                 events: opts.events.clone(),
+                last_activity: std::sync::Mutex::new(Instant::now()),
             });
             sessions.lock().await.insert(token.clone(), session.clone());
 
@@ -1370,11 +1824,13 @@ async fn handle_control(
                     reason: None,
                     session_token: Some(token.clone()),
                     resume: resume_out,
+                    chunk_batch: offer.chunk_batch,
+                    bundle_stream: offer.bundle_stream,
                 }),
             )
             .await?;
 
-            let res = match read_frame_timed(&mut stream).await {
+            let res = match wait_control_done(&mut stream, &session, offer.progress_sync).await {
                 Ok(Frame::Done(d)) if d.ok => {
                     let mut missing = 0usize;
                     let mut cancelled_count = 0usize;
@@ -1387,6 +1843,12 @@ async fn handle_control(
                         } else if !st.finalized {
                             missing += 1;
                         }
+                    }
+                    let bundle_done = session
+                        .bundle_files_done
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    if bundle_done < session.bundle_files_expected {
+                        missing += (session.bundle_files_expected - bundle_done) as usize;
                     }
                     if missing == 0 {
                         if let Some(tx) = &opts.events {
@@ -1443,8 +1905,11 @@ async fn handle_worker(
     session: Arc<ActiveSession>,
 ) -> Result<()> {
     loop {
-        let frame = match read_frame_timed(&mut stream).await {
-            Ok(f) => f,
+        let frame = match read_frame_with_timeout(&mut stream, SESSION_IDLE_TIMEOUT).await {
+            Ok(f) => {
+                session.touch();
+                f
+            }
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(e) => return Err(e.into()),
         };
@@ -1484,9 +1949,327 @@ async fn handle_worker(
             }
             continue;
         }
-        let Frame::Chunk(chunk) = frame else {
-            bail!("expected Chunk on worker stream, got {frame:?}");
-        };
+        match frame {
+            Frame::Chunk(chunk) => handle_worker_chunk(chunk, &session).await?,
+            Frame::ChunkBatch(chunks) => handle_worker_batch(chunks, &session).await?,
+            Frame::Bundle(bundle) => handle_worker_bundle(bundle, &session).await?,
+            other => bail!("expected Chunk, ChunkBatch, or Bundle on worker stream, got {other:?}"),
+        }
+    }
+}
+
+fn pack_bundle_groups(items: Vec<(FileMeta, PathBuf)>) -> Vec<Vec<(FileMeta, PathBuf)>> {
+    let mut groups = Vec::new();
+    let mut cur = Vec::new();
+    let mut cur_bytes = 0usize;
+    for item in items {
+        let est = item.0.size as usize + item.0.rel_path.len() + 16;
+        if !cur.is_empty()
+            && (cur_bytes + est > BUNDLE_TARGET_BYTES || cur.len() >= BUNDLE_MAX_FILES_PER_FRAME)
+        {
+            groups.push(std::mem::take(&mut cur));
+            cur_bytes = 0;
+        }
+        cur_bytes += est;
+        cur.push(item);
+    }
+    if !cur.is_empty() {
+        groups.push(cur);
+    }
+    groups
+}
+
+fn encode_bundle_frame(
+    items: Vec<(FileMeta, PathBuf)>,
+    compress: bool,
+) -> Result<(rlsend_proto::BundleFrame, u64)> {
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&(items.len() as u32).to_le_bytes());
+    let mut total_file_bytes = 0u64;
+    for (meta, path) in items {
+        let path_bytes = meta.rel_path.as_bytes();
+        raw.extend_from_slice(&(path_bytes.len() as u32).to_le_bytes());
+        raw.extend_from_slice(path_bytes);
+        raw.extend_from_slice(&meta.mtime_secs.to_le_bytes());
+        let data_len_pos = raw.len();
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        let data_start = raw.len();
+        if meta.size > 0 {
+            let f = std::fs::File::open(&path)
+                .with_context(|| format!("open bundle file {}", path.display()))?;
+            let len = meta.size as usize;
+            raw.resize(data_start + len, 0);
+            read_exact_at(&f, &mut raw[data_start..data_start + len], 0)
+                .with_context(|| format!("read bundle file {}", path.display()))?;
+        }
+        let actual_len = (raw.len() - data_start) as u32;
+        raw[data_len_pos..data_len_pos + 4].copy_from_slice(&actual_len.to_le_bytes());
+        total_file_bytes += meta.size;
+    }
+    let raw_len = raw.len() as u32;
+    let hash = *blake3::hash(&raw).as_bytes();
+    let (data, compressed) = if compress {
+        match zstd::bulk::compress(&raw, 1) {
+            Ok(z) if z.len() < raw.len() * 19 / 20 => (z, true),
+            _ => (raw, false),
+        }
+    } else {
+        (raw, false)
+    };
+    Ok((
+        rlsend_proto::BundleFrame {
+            compressed,
+            raw_len,
+            hash,
+            data,
+        },
+        total_file_bytes,
+    ))
+}
+
+async fn handle_worker_bundle(
+    bundle: rlsend_proto::BundleFrame,
+    session: &Arc<ActiveSession>,
+) -> Result<()> {
+    let sess = session.clone();
+    let (extracted_files, extracted_bytes) = tokio::task::spawn_blocking(move || -> Result<(u64, u64)> {
+        let raw = verify_chunk_bytes(
+            bundle.data,
+            bundle.raw_len as usize,
+            bundle.compressed,
+            bundle.hash,
+            BUNDLE_TRACKER_ID,
+            0,
+        )?;
+        if raw.len() < 4 {
+            bail!("truncated bundle payload");
+        }
+        let count = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+        let mut pos = 4usize;
+        let mut files_written = 0u64;
+        let mut bytes_written = 0u64;
+        let mut dirs = sess.bundle_dirs.lock().unwrap();
+        let (ref mut verified_dirs, ref mut fresh_dirs) = *dirs;
+
+        for _ in 0..count {
+            if raw.len().saturating_sub(pos) < 4 {
+                bail!("truncated bundle entry path len");
+            }
+            let path_len = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if raw.len().saturating_sub(pos) < path_len + 12 {
+                bail!("truncated bundle entry header");
+            }
+            let rel_str = std::str::from_utf8(&raw[pos..pos + path_len])
+                .context("invalid utf-8 path in bundle")?;
+            pos += path_len;
+            let mtime = i64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap());
+            pos += 8;
+            let data_len = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if raw.len().saturating_sub(pos) < data_len {
+                bail!("truncated bundle entry data");
+            }
+            let data = &raw[pos..pos + data_len];
+            pos += data_len;
+
+            let rel = sanitize_rel_path(rel_str)
+                .with_context(|| format!("rejected unsafe bundle path {rel_str:?}"))?;
+            let mut final_path = sess.out_dir.join(&rel);
+            let parent_is_fresh = if let Some(parent) = final_path.parent() {
+                if !verified_dirs.contains(parent) {
+                    if let Some(rel_parent) = rel.parent()
+                        && !rel_parent.as_os_str().is_empty()
+                    {
+                        ensure_no_symlink_under(&sess.out_dir, rel_parent)?;
+                    }
+                    if !parent.exists() {
+                        std::fs::create_dir_all(parent)?;
+                        fresh_dirs.insert(parent.to_path_buf());
+                    }
+                    verified_dirs.insert(parent.to_path_buf());
+                }
+                fresh_dirs.contains(parent)
+            } else {
+                false
+            };
+
+            let final_exists = if parent_is_fresh {
+                false
+            } else {
+                check_no_symlink_exists(&final_path)?
+            };
+            if final_exists {
+                match sess.policy {
+                    ConflictPolicy::Skip => {
+                        files_written += 1;
+                        bytes_written += data_len as u64;
+                        continue;
+                    }
+                    ConflictPolicy::Rename | ConflictPolicy::Ask => {
+                        final_path = crate::path_safe::rename_on_conflict(&final_path);
+                    }
+                    ConflictPolicy::Overwrite => {}
+                }
+            }
+
+            // Write directly to final_path (skip .rlsend.part + rename) after bundle BLAKE3 check.
+            let f = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&final_path)?;
+            if !data.is_empty() {
+                std::io::Write::write_all(&mut &f, data)?;
+            }
+            apply_mtime_file(&f, mtime);
+            files_written += 1;
+            bytes_written += data_len as u64;
+        }
+        if pos != raw.len() {
+            bail!("trailing bytes in bundle payload");
+        }
+        Ok((files_written, bytes_written))
+    })
+    .await
+    .context("bundle extract task failed")??;
+
+    let total_done = session
+        .bundle_files_done
+        .fetch_add(extracted_files, std::sync::atomic::Ordering::AcqRel)
+        + extracted_files;
+    let bundle_finished = total_done >= session.bundle_files_expected;
+    if let (Some(tx), Some(tracker)) = (&session.events, &session.progress) {
+        let mut t = tracker.lock().await;
+        let force = t.record_chunk(BUNDLE_TRACKER_ID, extracted_bytes, bundle_finished);
+        t.maybe_emit(tx, force);
+    }
+    Ok(())
+}
+
+async fn handle_worker_batch(mut chunks: Vec<ChunkFrame>, session: &Arc<ActiveSession>) -> Result<()> {
+    // Sort by file_id to guarantee a single lock order across concurrent worker streams.
+    chunks.sort_by_key(|c| c.file_id);
+
+    let mut guards = Vec::with_capacity(chunks.len());
+    let mut work = Vec::with_capacity(chunks.len());
+    let mut fallback = Vec::new();
+    for chunk in chunks {
+        if chunk.raw_len > session.chunk_size {
+            bail!("chunk raw_len exceeds negotiated chunk_size");
+        }
+        let file_arc = session
+            .files
+            .get(&chunk.file_id)
+            .cloned()
+            .context("unknown file_id in chunk batch")?;
+        let st = file_arc.lock_owned().await;
+        if st.total_chunks == 1 && st.file.is_none() {
+            if st.finalized || st.cancelled || st.completed.contains(&chunk.chunk_idx) {
+                continue;
+            }
+            let expected = chunk_expected_len(st.size, session.chunk_size, chunk.chunk_idx)
+                .context("chunk_idx out of range")?;
+            if expected != chunk.raw_len {
+                bail!(
+                    "unexpected chunk size for file {} chunk {}",
+                    chunk.file_id,
+                    chunk.chunk_idx
+                );
+            }
+            work.push((
+                chunk.file_id,
+                chunk.chunk_idx,
+                chunk.raw_len,
+                chunk.compressed,
+                chunk.hash,
+                chunk.data,
+                st.part_path.clone(),
+                st.final_path.clone(),
+                st.state_path.clone(),
+                st.mtime_secs,
+                st.overwrite,
+                st.state_written,
+            ));
+            guards.push(st);
+        } else {
+            drop(st);
+            fallback.push(chunk);
+        }
+    }
+
+    if !work.is_empty() {
+        let completed_meta: Vec<(u32, u32, u32)> =
+            work.iter().map(|w| (w.0, w.1, w.2)).collect();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            for (
+                file_id,
+                chunk_idx,
+                raw_len,
+                is_compressed,
+                expected_hash,
+                chunk_data,
+                part_path,
+                final_path,
+                state_path,
+                mtime,
+                overwrite,
+                state_written,
+            ) in work
+            {
+                let raw = verify_chunk_bytes(
+                    chunk_data,
+                    raw_len as usize,
+                    is_compressed,
+                    expected_hash,
+                    file_id,
+                    chunk_idx,
+                )?;
+                let f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&part_path)?;
+                std::io::Write::write_all(&mut &f, &raw)?;
+                finish_part_file(
+                    f,
+                    &part_path,
+                    &final_path,
+                    &state_path,
+                    mtime,
+                    overwrite,
+                    state_written,
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .context("batch verify/write task failed")??;
+
+        for (mut st, &(_, chunk_idx, _)) in guards.into_iter().zip(completed_meta.iter()) {
+            st.completed.insert(chunk_idx);
+            st.finalized = true;
+        }
+        if let (Some(tx), Some(tracker)) = (&session.events, &session.progress) {
+            let mut t = tracker.lock().await;
+            let mut force = false;
+            for &(file_id, _, raw_len) in &completed_meta {
+                if t.record_chunk(file_id, raw_len as u64, true) {
+                    force = true;
+                }
+            }
+            t.maybe_emit(tx, force);
+        }
+    }
+
+    for chunk in fallback {
+        handle_worker_chunk(chunk, session).await?;
+    }
+    Ok(())
+}
+
+async fn handle_worker_chunk(chunk: ChunkFrame, session: &Arc<ActiveSession>) -> Result<()> {
+    {
         if chunk.raw_len > session.chunk_size {
             bail!("chunk raw_len exceeds negotiated chunk_size");
         }
@@ -1496,71 +2279,153 @@ async fn handle_worker(
             .cloned()
             .context("unknown file_id in chunk")?;
 
-        let expected_hash = chunk.hash;
-        let expected_raw_len = chunk.raw_len as usize;
-        let is_compressed = chunk.compressed;
-        let chunk_data = chunk.data;
-        let chunk_file_id = chunk.file_id;
-        let chunk_idx = chunk.chunk_idx;
-        let raw = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-            let raw = if is_compressed {
-                zstd::bulk::decompress(&chunk_data, expected_raw_len)
-                    .context("zstd decompress failed")?
-            } else {
-                chunk_data
-            };
-            if raw.len() != expected_raw_len {
-                bail!("chunk length mismatch");
+        let is_single_shot = {
+            let st = file_arc.lock().await;
+            st.total_chunks == 1 && st.file.is_none()
+        };
+        let file_finalized = if is_single_shot {
+            // Keep the per-file lock across write+rename so CancelFile or duplicate chunk 0 cannot race.
+            let mut st = file_arc.lock().await;
+            if st.finalized || st.cancelled || st.completed.contains(&chunk.chunk_idx) {
+                return Ok(());
             }
-            if *blake3::hash(&raw).as_bytes() != expected_hash {
+            let expected = chunk_expected_len(st.size, session.chunk_size, chunk.chunk_idx)
+                .context("chunk_idx out of range")?;
+            if expected != chunk.raw_len {
                 bail!(
-                    "BLAKE3 mismatch on file {} chunk {}",
-                    chunk_file_id,
-                    chunk_idx
+                    "unexpected chunk size for file {} chunk {}",
+                    chunk.file_id,
+                    chunk.chunk_idx
                 );
             }
-            Ok(raw)
-        })
-        .await
-        .context("chunk verify task failed")??;
-
-        let mut st = file_arc.lock().await;
-        if st.finalized || st.cancelled {
-            continue;
-        }
-        let expected = chunk_expected_len(st.size, session.chunk_size, chunk.chunk_idx)
-            .context("chunk_idx out of range")?;
-        if expected != chunk.raw_len {
-            bail!("unexpected chunk size for file {} chunk {}", chunk.file_id, chunk.chunk_idx);
-        }
-        if st.completed.contains(&chunk.chunk_idx) {
-            continue;
-        }
-        let offset = chunk.chunk_idx as u64 * session.chunk_size as u64;
-        let f = st.file.as_mut().context("part file already closed")?;
-        f.seek(SeekFrom::Start(offset)).await?;
-        f.write_all(&raw).await?;
-        st.completed.insert(chunk.chunk_idx);
-        st.dirty_chunks += 1;
-
-        let file_finalized = if st.completed.len() as u32 == st.total_chunks {
-            finalize_file(&mut st).await?;
+            let expected_hash = chunk.hash;
+            let expected_raw_len = chunk.raw_len as usize;
+            let is_compressed = chunk.compressed;
+            let chunk_data = chunk.data;
+            let chunk_file_id = chunk.file_id;
+            let chunk_idx = chunk.chunk_idx;
+            let part_path = st.part_path.clone();
+            let final_path = st.final_path.clone();
+            let state_path = st.state_path.clone();
+            let mtime = st.mtime_secs;
+            let overwrite = st.overwrite;
+            let state_written = st.state_written;
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let raw = verify_chunk_bytes(
+                    chunk_data,
+                    expected_raw_len,
+                    is_compressed,
+                    expected_hash,
+                    chunk_file_id,
+                    chunk_idx,
+                )?;
+                let f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&part_path)?;
+                std::io::Write::write_all(&mut &f, &raw)?;
+                finish_part_file(
+                    f,
+                    &part_path,
+                    &final_path,
+                    &state_path,
+                    mtime,
+                    overwrite,
+                    state_written,
+                )
+            })
+            .await
+            .context("single-chunk verify/write task failed")??;
+            st.completed.insert(chunk.chunk_idx);
+            st.finalized = true;
+            drop(st);
             true
         } else {
-            if st.dirty_chunks >= STATE_FLUSH_CHUNKS
-                || st.last_persist.elapsed() >= STATE_FLUSH_INTERVAL
+            let (file_handle, file_size) = {
+                let mut st = file_arc.lock().await;
+                if st.finalized
+                    || st.cancelled
+                    || st.completed.contains(&chunk.chunk_idx)
+                    || !st.in_flight.insert(chunk.chunk_idx)
+                {
+                    return Ok(());
+                }
+                match st.file.clone() {
+                    Some(fh) => (fh, st.size),
+                    None => {
+                        st.in_flight.remove(&chunk.chunk_idx);
+                        bail!("part file already closed");
+                    }
+                }
+            };
+            let expected = match chunk_expected_len(file_size, session.chunk_size, chunk.chunk_idx)
             {
-                persist_state(&mut st, session.chunk_size).await?;
+                Some(v) => v,
+                None => {
+                    file_arc.lock().await.in_flight.remove(&chunk.chunk_idx);
+                    bail!("chunk_idx out of range");
+                }
+            };
+            if expected != chunk.raw_len {
+                file_arc.lock().await.in_flight.remove(&chunk.chunk_idx);
+                bail!(
+                    "unexpected chunk size for file {} chunk {}",
+                    chunk.file_id,
+                    chunk.chunk_idx
+                );
             }
-            false
+            let offset = chunk.chunk_idx as u64 * session.chunk_size as u64;
+            let expected_hash = chunk.hash;
+            let expected_raw_len = chunk.raw_len as usize;
+            let is_compressed = chunk.compressed;
+            let chunk_data = chunk.data;
+            let chunk_file_id = chunk.file_id;
+            let chunk_idx = chunk.chunk_idx;
+            let write_res = tokio::task::spawn_blocking(move || -> Result<()> {
+                let raw = verify_chunk_bytes(
+                    chunk_data,
+                    expected_raw_len,
+                    is_compressed,
+                    expected_hash,
+                    chunk_file_id,
+                    chunk_idx,
+                )?;
+                write_all_at(&file_handle, &raw, offset)
+                    .with_context(|| format!("write file {} chunk {}", chunk_file_id, chunk_idx))?;
+                Ok(())
+            })
+            .await
+            .context("chunk verify/write task failed")?;
+            let mut st = file_arc.lock().await;
+            st.in_flight.remove(&chunk.chunk_idx);
+            write_res?;
+            if st.finalized || st.cancelled || !st.completed.insert(chunk.chunk_idx) {
+                return Ok(());
+            }
+            st.dirty_chunks += 1;
+            let finalized = if st.completed.len() as u32 == st.total_chunks && st.in_flight.is_empty()
+            {
+                finalize_file(&mut st).await?;
+                true
+            } else {
+                if st.dirty_chunks >= STATE_FLUSH_CHUNKS
+                    || st.last_persist.elapsed() >= STATE_FLUSH_INTERVAL
+                {
+                    persist_state(&mut st, session.chunk_size).await?;
+                }
+                false
+            };
+            drop(st);
+            finalized
         };
-        drop(st);
         if let (Some(tx), Some(tracker)) = (&session.events, &session.progress) {
             let mut t = tracker.lock().await;
             let force = t.record_chunk(chunk.file_id, chunk.raw_len as u64, file_finalized);
             t.maybe_emit(tx, force);
         }
     }
+    Ok(())
 }
 
 async fn persist_state(st: &mut FileRecvState, chunk_size: u32) -> Result<()> {
@@ -1573,37 +2438,154 @@ async fn persist_state(st: &mut FileRecvState, chunk_size: u32) -> Result<()> {
     let data = serde_json::to_vec(&state)?;
     fs::write(&tmp, data).await?;
     atomic_replace_async(tmp, st.state_path.clone()).await?;
+    st.state_written = true;
     st.dirty_chunks = 0;
     st.last_persist = Instant::now();
     Ok(())
 }
 
-async fn finalize_file(st: &mut FileRecvState) -> Result<()> {
-    if let Some(mut f) = st.file.take() {
-        f.set_len(st.size).await?;
-        f.flush().await?;
-        f.sync_all().await?;
-    }
-    if st.overwrite {
-        atomic_replace_async(st.part_path.clone(), st.final_path.clone()).await?;
+fn verify_chunk_bytes(
+    chunk_data: Vec<u8>,
+    expected_raw_len: usize,
+    is_compressed: bool,
+    expected_hash: [u8; 32],
+    chunk_file_id: u32,
+    chunk_idx: u32,
+) -> Result<Vec<u8>> {
+    let raw = if is_compressed {
+        zstd::bulk::decompress(&chunk_data, expected_raw_len)
+            .context("zstd decompress failed")?
     } else {
-        fs::rename(&st.part_path, &st.final_path).await?;
+        chunk_data
+    };
+    if raw.len() != expected_raw_len {
+        bail!("chunk length mismatch");
     }
-    let _ = fs::remove_file(&st.state_path).await;
-    apply_mtime(&st.final_path, st.mtime_secs);
+    if *blake3::hash(&raw).as_bytes() != expected_hash {
+        bail!(
+            "BLAKE3 mismatch on file {} chunk {}",
+            chunk_file_id,
+            chunk_idx
+        );
+    }
+    Ok(raw)
+}
+
+fn finish_part_file(
+    file: std::fs::File,
+    part_path: &Path,
+    final_path: &Path,
+    state_path: &Path,
+    mtime: i64,
+    overwrite: bool,
+    state_written: bool,
+) -> Result<()> {
+    apply_mtime_file(&file, mtime);
+    drop(file);
+    if overwrite {
+        atomic_replace(part_path, final_path)?;
+    } else {
+        std::fs::rename(part_path, final_path)?;
+    }
+    if state_written {
+        let _ = std::fs::remove_file(state_path);
+    }
+    Ok(())
+}
+
+async fn finalize_file(st: &mut FileRecvState) -> Result<()> {
+    if let Some(f) = st.file.take() {
+        let size = st.size;
+        let mtime = st.mtime_secs;
+        let part_path = st.part_path.clone();
+        let final_path = st.final_path.clone();
+        let state_path = st.state_path.clone();
+        let overwrite = st.overwrite;
+        let should_sync = st.total_chunks > 1;
+        let state_written = st.state_written;
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            if f.metadata().map(|m| m.len()).unwrap_or(0) != size {
+                f.set_len(size)?;
+            }
+            if should_sync {
+                f.sync_all()?;
+            }
+            let owned = Arc::try_unwrap(f).map_err(|_| anyhow::anyhow!("part file still in use"))?;
+            finish_part_file(
+                owned,
+                &part_path,
+                &final_path,
+                &state_path,
+                mtime,
+                overwrite,
+                state_written,
+            )
+        })
+        .await
+        .context("finalize task failed")??;
+    } else {
+        if st.overwrite {
+            atomic_replace_async(st.part_path.clone(), st.final_path.clone()).await?;
+        } else {
+            fs::rename(&st.part_path, &st.final_path).await?;
+        }
+        let _ = fs::remove_file(&st.state_path).await;
+    }
     st.finalized = true;
     Ok(())
+}
+
+fn read_exact_at(file: &std::fs::File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::read_at(file, buf, offset)?;
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_read(file, buf, offset)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected EOF reading chunk",
+            ));
+        }
+        buf = &mut buf[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+fn write_all_at(file: &std::fs::File, mut buf: &[u8], mut offset: u64) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::write_at(file, buf, offset)?;
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_write(file, buf, offset)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write chunk bytes",
+            ));
+        }
+        buf = &buf[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+fn apply_mtime_file(file: &std::fs::File, secs: i64) {
+    if secs <= 0 {
+        return;
+    }
+    if let Some(t) = UNIX_EPOCH.checked_add(Duration::from_secs(secs as u64)) {
+        let _ = file.set_modified(t);
+    }
 }
 
 fn apply_mtime(path: &Path, secs: i64) {
     if secs <= 0 {
         return;
     }
-    let Some(t) = UNIX_EPOCH.checked_add(Duration::from_secs(secs as u64)) else {
-        return;
-    };
     if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
-        let _ = f.set_modified(t);
+        apply_mtime_file(&f, secs);
     }
 }
 
@@ -2027,6 +3009,11 @@ mod tests {
                 ],
                 chunk_size: 1024,
                 conflict: ConflictPolicy::Overwrite,
+                progress_sync: false,
+                chunk_batch: false,
+                bundle_stream: false,
+                bundle_files: 0,
+                bundle_bytes: 0,
             }),
         )
         .await
@@ -2057,6 +3044,11 @@ mod tests {
                 }],
                 chunk_size: 1024,
                 conflict: ConflictPolicy::Overwrite,
+                progress_sync: false,
+                chunk_batch: false,
+                bundle_stream: false,
+                bundle_files: 0,
+                bundle_bytes: 0,
             }),
         )
         .await
@@ -2190,6 +3182,64 @@ mod tests {
     }
 
     #[test]
+    fn rolling_speed_and_remote_progress_sync() {
+        let mut tracker = ProgressTracker::new(
+            TransferDirection::Send,
+            "peer".into(),
+            vec![(1, "a.bin".into(), 10_000, false)],
+            None,
+        );
+        let t0 = tracker.started;
+        tracker.samples.clear();
+        tracker.samples.push_back((t0, 0));
+        tracker.done_bytes = 2_000;
+        let bps = tracker.rolling_speed(t0 + Duration::from_secs(1));
+        assert!((1900..=2100).contains(&bps), "expected ~2000 B/s, got {bps}");
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tracker.apply_remote_progress(ProgressSync {
+            done_bytes: 1_500,
+            bytes_per_sec: 1_234,
+            eta_secs: Some(7),
+        });
+        tracker.maybe_emit(&tx, true);
+        let Some(EngineEvent::Progress {
+            done_bytes,
+            bytes_per_sec,
+            eta_secs,
+            ..
+        }) = rx.try_recv().ok()
+        else {
+            panic!("expected Progress event");
+        };
+        assert_eq!(done_bytes, 1_500);
+        assert_eq!(bytes_per_sec, 1_234);
+        assert_eq!(eta_secs, Some(7));
+    }
+
+    #[test]
+    fn thousand_small_files_do_not_spam_progress_events() {
+        let entries: Vec<_> = (1..=1000u32)
+            .map(|i| (i, format!("photos/f_{i}.jpg"), 4096u64, false))
+            .collect();
+        let mut tracker =
+            ProgressTracker::new(TransferDirection::Send, "peer".into(), entries, None);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        for i in 1..=1000u32 {
+            let force = tracker.record_chunk(i, 4096, true);
+            tracker.maybe_emit(&tx, force);
+        }
+        let mut emitted = 0usize;
+        while rx.try_recv().is_ok() {
+            emitted += 1;
+        }
+        assert!(
+            emitted <= 3,
+            "expected throttled emits for 1000 rapid files, got {emitted}"
+        );
+    }
+
+    #[test]
     fn atomic_replace_preserves_dest_on_missing_tmp() {
         let dir = std::env::temp_dir().join(format!("rlsend-atomic-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2200,5 +3250,227 @@ mod tests {
         assert!(atomic_replace(&missing, &dest).is_err());
         assert_eq!(std::fs::read(&dest).unwrap(), b"keep-me");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn duplicate_single_chunk_preserves_data_and_mtime() {
+        let base = std::env::temp_dir().join(format!("rlsend-dupsingle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let out = base.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+
+        let srv_id = generate_identity("srv").unwrap();
+        let cli_id = generate_identity("cli").unwrap();
+        let srv_fp = srv_id.fingerprint;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let srv = tokio::spawn(serve_on_listener(
+            srv_id,
+            ReceiveOptions {
+                bind: addr.clone(),
+                device_name: "srv".into(),
+                out_dir: out.clone(),
+                live_out_dir: None,
+                conflict: ConflictPolicy::Overwrite,
+                accept_all: true,
+                trust_store: None,
+                approve: None,
+                events: None,
+            },
+            listener,
+        ));
+
+        let payload = b"single-chunk-payload".to_vec();
+        let expected_mtime = 1_700_000_000i64;
+        let hash = *blake3::hash(&payload).as_bytes();
+
+        let (mut ctrl, _) = connect_tls(&addr, &cli_id, Some(srv_fp)).await.unwrap();
+        write_frame(
+            &mut ctrl,
+            &Frame::Hello(Hello {
+                version: PROTO_VERSION,
+                device_name: "cli".into(),
+                role: Role::Control,
+                session_token: None,
+            }),
+        )
+        .await
+        .unwrap();
+        write_frame(
+            &mut ctrl,
+            &Frame::Offer(Offer {
+                files: vec![FileMeta {
+                    id: 1,
+                    rel_path: "once.bin".into(),
+                    size: payload.len() as u64,
+                    mtime_secs: expected_mtime,
+                }],
+                chunk_size: 4096,
+                conflict: ConflictPolicy::Overwrite,
+                progress_sync: false,
+                chunk_batch: false,
+                bundle_stream: false,
+                bundle_files: 0,
+                bundle_bytes: 0,
+            }),
+        )
+        .await
+        .unwrap();
+        let Frame::OfferReply(reply) = read_frame(&mut ctrl).await.unwrap() else {
+            panic!("expected OfferReply");
+        };
+        let token = reply.session_token.unwrap();
+
+        // Send duplicate chunk 0 concurrently across two worker streams.
+        let mut workers = Vec::new();
+        for _ in 0..2 {
+            let cli_id = cli_id.clone();
+            let addr = addr.clone();
+            let token = token.clone();
+            let data = payload.clone();
+            workers.push(tokio::spawn(async move {
+                let (mut ws, _) = connect_tls(&addr, &cli_id, Some(srv_fp)).await.unwrap();
+                write_frame(
+                    &mut ws,
+                    &Frame::Hello(Hello {
+                        version: PROTO_VERSION,
+                        device_name: "cli".into(),
+                        role: Role::Worker,
+                        session_token: Some(token),
+                    }),
+                )
+                .await
+                .unwrap();
+                write_frame(
+                    &mut ws,
+                    &Frame::Chunk(ChunkFrame {
+                        file_id: 1,
+                        chunk_idx: 0,
+                        raw_len: data.len() as u32,
+                        compressed: false,
+                        hash,
+                        data,
+                    }),
+                )
+                .await
+                .unwrap();
+                write_frame(
+                    &mut ws,
+                    &Frame::Done(Done {
+                        ok: true,
+                        message: None,
+                    }),
+                )
+                .await
+                .unwrap();
+                assert!(matches!(read_frame(&mut ws).await.unwrap(), Frame::Done(d) if d.ok));
+            }));
+        }
+        for w in workers {
+            w.await.unwrap();
+        }
+        write_frame(
+            &mut ctrl,
+            &Frame::Done(Done {
+                ok: true,
+                message: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(read_frame(&mut ctrl).await.unwrap(), Frame::Done(d) if d.ok));
+
+        let final_path = out.join("once.bin");
+        assert_eq!(std::fs::read(&final_path).unwrap(), payload);
+        let got_mtime = std::fs::metadata(&final_path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert_eq!(got_mtime, expected_mtime);
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn streaming_bundle_transfers_many_small_files_with_nested_dirs() {
+        let base = std::env::temp_dir().join(format!("rlsend-bundle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("bundle_src");
+        let sub = src.join("nested");
+        let out = base.join("out");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+
+        for i in 0..32u32 {
+            let dir = if i % 2 == 0 { &src } else { &sub };
+            let data = if i == 0 {
+                Vec::new()
+            } else {
+                format!("file-{i}-hello-bundle! ").repeat(10).into_bytes()
+            };
+            std::fs::write(dir.join(format!("item_{i:02}.txt")), data).unwrap();
+        }
+
+        let srv_id = generate_identity("srv").unwrap();
+        let cli_id = generate_identity("cli").unwrap();
+        let srv_fp = srv_id.fingerprint;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let srv = tokio::spawn(serve_on_listener(
+            srv_id,
+            ReceiveOptions {
+                bind: addr.clone(),
+                device_name: "srv".into(),
+                out_dir: out.clone(),
+                live_out_dir: None,
+                conflict: ConflictPolicy::Overwrite,
+                accept_all: true,
+                trust_store: None,
+                approve: None,
+                events: None,
+            },
+            listener,
+        ));
+
+        let stats = send_files(
+            &cli_id,
+            SendOptions {
+                addr,
+                device_name: "cli".into(),
+                paths: vec![src],
+                streams: 4,
+                compress: true,
+                chunk_size: 4 * 1024 * 1024,
+                conflict: ConflictPolicy::Overwrite,
+                pinned_fp: Some(srv_fp),
+                max_bytes_per_sec: None,
+                control: None,
+                events: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(stats.files, 32);
+        assert!(stats.bytes_sent < stats.bytes_raw, "expected cross-file zstd savings");
+        assert_eq!(std::fs::read(out.join("bundle_src/item_00.txt")).unwrap(), b"");
+        for i in 1..32u32 {
+            let p = if i % 2 == 0 {
+                out.join(format!("bundle_src/item_{i:02}.txt"))
+            } else {
+                out.join(format!("bundle_src/nested/item_{i:02}.txt"))
+            };
+            let expected = format!("file-{i}-hello-bundle! ").repeat(10).into_bytes();
+            assert_eq!(std::fs::read(p).unwrap(), expected);
+        }
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

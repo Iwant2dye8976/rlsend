@@ -63,22 +63,29 @@ class SendTab extends StatelessWidget {
     final activeSendProgress =
         (progress != null && progress.direction == 'send') ? progress : null;
 
-    // Match each selected path to at most one progress group so identically named
-    // files from different folders never collide on the same progress row.
+    // Match each selected path to at most one progress group in O(N) so identically named
+    // files from different folders never collide and 1000+ file transfers stay smooth.
     final groups = activeSendProgress != null
         ? groupTransferFiles(activeSendProgress.files)
         : const <TransferGroupItem>[];
     final matchedGroups = <int, TransferGroupItem>{};
     final usedGroupIndices = <int>{};
-    if (activeSendProgress != null) {
+    if (activeSendProgress != null && groups.isNotEmpty) {
+      final indicesByKey = <String, List<int>>{};
+      for (int g = 0; g < groups.length; g++) {
+        indicesByKey.putIfAbsent(groups[g].key, () => []).add(g);
+      }
+      final cursorByKey = <String, int>{};
       for (int i = 0; i < selectedPaths.length; i++) {
         final key = itemKeyForPath(selectedPaths[i]);
-        for (int g = 0; g < groups.length; g++) {
-          if (!usedGroupIndices.contains(g) && groups[g].key == key) {
-            matchedGroups[i] = groups[g];
-            usedGroupIndices.add(g);
-            break;
-          }
+        final bucket = indicesByKey[key];
+        if (bucket == null) continue;
+        final cursor = cursorByKey[key] ?? 0;
+        if (cursor < bucket.length) {
+          final g = bucket[cursor];
+          matchedGroups[i] = groups[g];
+          usedGroupIndices.add(g);
+          cursorByKey[key] = cursor + 1;
         }
       }
     }

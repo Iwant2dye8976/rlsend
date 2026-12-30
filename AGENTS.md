@@ -8,3 +8,5 @@ Rules for working in this repo:
 - **Bump version after changes:** Update `version` under `[workspace.package]` in `Cargo.toml` after making changes.
 - **Gitignore task-only files:** Whenever any file or document is created just for a task, add it to `.gitignore`.
 - **Commit scheme:** Follow conventional purpose prefixes: `fix`, `feat`, `docs`, `chore`.
+- **Install Android APK after rebuild:** After rebuilding the Android app, always install it through `adb`.
+- **Open Windows app after rebuild:** After rebuilding the Windows app, always open it.
