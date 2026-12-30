@@ -342,10 +342,16 @@ impl DiscoveryHandle {
     }
 
     pub fn shutdown(self) {
-        for t in self.tasks {
+        drop(self);
+    }
+}
+
+impl Drop for DiscoveryHandle {
+    fn drop(&mut self) {
+        for t in self.tasks.drain(..) {
             t.abort();
         }
-        if let Some(d) = self.mdns {
+        if let Some(d) = self.mdns.take() {
             let _ = d.shutdown();
         }
     }
@@ -443,34 +449,28 @@ async fn run_udp_discovery(
         let _ = sock.send_to(&probe_payload, *target).await;
     }
 
+    let send_round = async |sock: &UdpSocket,
+                            targets: &mut Vec<SocketAddr>,
+                            joined: &mut HashSet<Ipv4Addr>| {
+        // Periodically probe too so peers reply directly even if this host bound an
+        // ephemeral port or virtual adapters swallowed multicast traffic.
+        refresh_targets(sock, targets, joined);
+        let probe_payload = encode_beacon(&device_name, &self_fp, transfer_port, Some("probe"));
+        let payload = announce.then(|| encode_beacon(&device_name, &self_fp, transfer_port, None));
+        for target in targets.iter() {
+            let _ = sock.send_to(&probe_payload, *target).await;
+            if let Some(ref p) = payload {
+                let _ = sock.send_to(p, *target).await;
+            }
+        }
+    };
+
     let mut tick = tokio::time::interval(ANNOUNCE_INTERVAL);
     let mut buf = [0u8; 2048];
     loop {
         tokio::select! {
-            _ = tick.tick() => {
-                // Periodically probe too so peers reply directly even if this host bound an
-                // ephemeral port or virtual adapters swallowed multicast traffic.
-                refresh_targets(&sock, &mut targets, &mut joined_ifaces);
-                let probe_payload = encode_beacon(&device_name, &self_fp, transfer_port, Some("probe"));
-                let payload = announce.then(|| encode_beacon(&device_name, &self_fp, transfer_port, None));
-                for target in &targets {
-                    let _ = sock.send_to(&probe_payload, *target).await;
-                    if let Some(ref p) = payload {
-                        let _ = sock.send_to(p, *target).await;
-                    }
-                }
-            }
-            _ = probe_notify.notified() => {
-                refresh_targets(&sock, &mut targets, &mut joined_ifaces);
-                let probe_payload = encode_beacon(&device_name, &self_fp, transfer_port, Some("probe"));
-                let payload = announce.then(|| encode_beacon(&device_name, &self_fp, transfer_port, None));
-                for target in &targets {
-                    let _ = sock.send_to(&probe_payload, *target).await;
-                    if let Some(ref p) = payload {
-                        let _ = sock.send_to(p, *target).await;
-                    }
-                }
-            }
+            _ = tick.tick() => send_round(&sock, &mut targets, &mut joined_ifaces).await,
+            _ = probe_notify.notified() => send_round(&sock, &mut targets, &mut joined_ifaces).await,
             res = sock.recv_from(&mut buf) => {
                 let Ok((n, src)) = res else { continue };
                 let Ok(beacon) = serde_json::from_slice::<UdpBeacon>(&buf[..n]) else { continue };

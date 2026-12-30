@@ -621,45 +621,25 @@ class TransferProgressPanel extends StatelessWidget {
   const TransferProgressPanel({
     super.key,
     required this.progress,
-    required this.onTogglePause,
-    required this.onCancel,
     this.cancelledKeys = const {},
     this.onCancelItem,
-    this.showHeader = true,
   });
 
   final api.ProgressView progress;
-  final VoidCallback onTogglePause;
-  final VoidCallback onCancel;
   final Set<String> cancelledKeys;
   final void Function(TransferGroupItem item)? onCancelItem;
-  final bool showHeader;
 
   @override
   Widget build(BuildContext context) {
     final p = progress;
     final brightness = Theme.of(context).brightness;
-    final isSend = p.direction == 'send';
-    final total = p.totalBytes.toDouble();
-    final done = p.doneBytes.toDouble();
-    final frac = total > 0 ? (done / total).clamp(0.0, 1.0) : 0.0;
-    final pct = (frac * 100).round();
-    final speed = p.bytesPerSec.toDouble();
     final isComplete = p.totalFiles > 0 && p.doneFiles >= p.totalFiles;
-
+    final speed = p.bytesPerSec.toDouble();
     final accent = isComplete
         ? RlsendColors.successColor(brightness)
         : p.paused
             ? RlsendColors.warningColor(brightness)
             : RlsendColors.accent(brightness);
-    final danger = RlsendColors.dangerColor(brightness);
-
-    final etaText = formatEta(
-      p.etaSecs?.toInt(),
-      paused: p.paused,
-      completed: isComplete,
-    );
-
     final groups = groupTransferFiles(p.files);
     final borderColor =
         accent.withValues(alpha: brightness == Brightness.dark ? 0.42 : 0.32);
@@ -674,139 +654,7 @@ class TransferProgressPanel extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            if (showHeader) ...[
-              Row(
-                children: [
-                  Container(
-                    width: 36,
-                    height: 36,
-                    decoration: BoxDecoration(
-                      color: RlsendColors.softTint(accent, brightness),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: Icon(
-                      isComplete
-                          ? Icons.check_circle_outline_rounded
-                          : p.paused
-                              ? Icons.pause_circle_outline_rounded
-                              : isSend
-                                  ? Icons.north_east_rounded
-                                  : Icons.south_west_rounded,
-                      color: accent,
-                      size: 19,
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          isComplete
-                              ? (isSend ? 'Transfer sent' : 'Transfer received')
-                              : (isSend
-                                  ? 'Sending to ${p.peerName}'
-                                  : 'Receiving from ${p.peerName}'),
-                          style: Theme.of(context).textTheme.titleSmall,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          '${p.doneFiles} of ${p.totalFiles} file(s) · ${formatBytes(done)} / ${formatBytes(total)}',
-                          style:
-                              Theme.of(context).textTheme.bodySmall?.copyWith(
-                                    fontFeatures: _tabular,
-                                  ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  _MetricPill(label: '$pct%', color: accent, bold: true),
-                ],
-              ),
-              const SizedBox(height: 12),
-              FlatProgressBar(value: frac, color: accent, height: 8),
-              const SizedBox(height: 12),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                alignment: WrapAlignment.spaceBetween,
-                children: [
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 6,
-                    children: [
-                      _MetricPill(
-                        icon: Icons.speed_rounded,
-                        label: '${formatBytes(speed)}/s',
-                        color: RlsendColors.accent(brightness),
-                      ),
-                      _MetricPill(
-                        icon: isComplete
-                            ? Icons.check_rounded
-                            : p.paused
-                                ? Icons.pause_rounded
-                                : Icons.schedule_rounded,
-                        label: etaText,
-                        color: isComplete
-                            ? RlsendColors.successColor(brightness)
-                            : p.paused
-                                ? RlsendColors.warningColor(brightness)
-                                : RlsendColors.mutedFg(brightness),
-                      ),
-                    ],
-                  ),
-                  if (isSend)
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 6,
-                      children: [
-                        OutlinedButton.icon(
-                          onPressed: onTogglePause,
-                          style: OutlinedButton.styleFrom(
-                            minimumSize: const Size(0, 36),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 8,
-                            ),
-                          ),
-                          icon: Icon(
-                            p.paused
-                                ? Icons.play_arrow_rounded
-                                : Icons.pause_rounded,
-                            size: 17,
-                          ),
-                          label: Text(p.paused ? 'Resume' : 'Pause'),
-                        ),
-                        OutlinedButton.icon(
-                          onPressed: onCancel,
-                          style: OutlinedButton.styleFrom(
-                            minimumSize: const Size(0, 36),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 8,
-                            ),
-                            foregroundColor: danger,
-                            side: BorderSide(
-                              color: danger.withValues(alpha: 0.4),
-                            ),
-                          ),
-                          icon: const Icon(Icons.close_rounded, size: 17),
-                          label: const Text('Cancel'),
-                        ),
-                      ],
-                    ),
-                ],
-              ),
-            ],
             if (groups.isNotEmpty) ...[
-              if (showHeader) ...[
-                const SizedBox(height: 14),
-                const Divider(),
-                const SizedBox(height: 12),
-              ],
               Text(
                 'Items (${groups.length})',
                 style: Theme.of(context).textTheme.bodySmall?.copyWith(
@@ -869,50 +717,6 @@ class FlatProgressBar extends StatelessWidget {
             valueColor: AlwaysStoppedAnimation<Color>(color),
           );
         },
-      ),
-    );
-  }
-}
-
-class _MetricPill extends StatelessWidget {
-  const _MetricPill({
-    this.icon,
-    required this.label,
-    required this.color,
-    this.bold = false,
-  });
-
-  final IconData? icon;
-  final String label;
-  final Color color;
-  final bool bold;
-
-  @override
-  Widget build(BuildContext context) {
-    final brightness = Theme.of(context).brightness;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4.5),
-      decoration: BoxDecoration(
-        color: RlsendColors.softTint(color, brightness),
-        borderRadius: BorderRadius.circular(999),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (icon != null) ...[
-            Icon(icon, size: 13.5, color: color),
-            const SizedBox(width: 5),
-          ],
-          Text(
-            label,
-            style: TextStyle(
-              fontSize: 12,
-              fontWeight: bold ? FontWeight.w700 : FontWeight.w600,
-              color: color,
-              fontFeatures: _tabular,
-            ),
-          ),
-        ],
       ),
     );
   }

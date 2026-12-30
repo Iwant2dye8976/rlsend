@@ -879,7 +879,7 @@ dependencies = [
 
 [[package]]
 name = "rlsend-cli"
-version = "0.3.16"
+version = "0.3.17"
 dependencies = [
  "anyhow",
  "clap",
@@ -890,7 +890,7 @@ dependencies = [
 
 [[package]]
 name = "rlsend-core"
-version = "0.3.16"
+version = "0.3.17"
 dependencies = [
  "anyhow",
  "blake3",
@@ -909,7 +909,7 @@ dependencies = [
 
 [[package]]
 name = "rlsend-ffi"
-version = "0.3.16"
+version = "0.3.17"
 dependencies = [
  "anyhow",
  "flutter_rust_bridge",
@@ -920,7 +920,7 @@ dependencies = [
 
 [[package]]
 name = "rlsend-proto"
-version = "0.3.16"
+version = "0.3.17"
 dependencies = [
  "serde",
  "serde_json",

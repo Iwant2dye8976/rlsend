@@ -41,6 +41,58 @@ pub fn sanitize_rel_path(raw: &str) -> Result<PathBuf> {
     Ok(out)
 }
 
+/// Verify that no existing path component of `rel` beneath `root` is a symlink.
+/// `root` itself is not checked because users may choose a symlinked Downloads directory.
+pub fn ensure_no_symlink_under(root: &Path, rel: &Path) -> Result<()> {
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                bail!("symlink rejected in destination path: {}", cur.display());
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Replace `dest` with `tmp` without leaving `dest` deleted if rename fails.
+pub fn atomic_replace(tmp: &Path, dest: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::rename(tmp, dest)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        if !tmp.exists() {
+            bail!("replacement temp file missing: {}", tmp.display());
+        }
+        if !dest.exists() {
+            std::fs::rename(tmp, dest)?;
+            return Ok(());
+        }
+        let mut bak_os = dest.as_os_str().to_os_string();
+        bak_os.push(".rlsend.bak");
+        let bak = PathBuf::from(bak_os);
+        let _ = std::fs::remove_file(&bak);
+        std::fs::rename(dest, &bak)?;
+        match std::fs::rename(tmp, dest) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&bak);
+                Ok(())
+            }
+            Err(e) => {
+                let _ = std::fs::rename(&bak, dest);
+                Err(e.into())
+            }
+        }
+    }
+}
+
 /// Find a non-colliding sibling path like `name (1).ext`.
 pub fn rename_on_conflict(dest: &Path) -> PathBuf {
     if !dest.exists() {

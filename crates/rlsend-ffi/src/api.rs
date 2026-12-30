@@ -129,6 +129,7 @@ struct Engine {
     port: u16,
     settings_path: PathBuf,
     live_out_dir: Arc<std::sync::RwLock<PathBuf>>,
+    evt_tx: mpsc::UnboundedSender<EngineEvent>,
     discovery: Mutex<Option<DiscoveryHandle>>,
     lan_ips_cache: Mutex<(std::time::Instant, Vec<String>)>,
     shared: Arc<Mutex<SharedState>>,
@@ -202,10 +203,8 @@ fn save_settings(path: &std::path::Path, s: &SettingsView) -> Result<()> {
     );
     let tmp = path.with_extension("conf.tmp");
     std::fs::write(&tmp, body).with_context(|| format!("write {}", tmp.display()))?;
-    if path.exists() {
-        let _ = std::fs::remove_file(path);
-    }
-    std::fs::rename(&tmp, path).with_context(|| format!("rename {}", path.display()))?;
+    rlsend_core::path_safe::atomic_replace(&tmp, path)
+        .with_context(|| format!("replace {}", path.display()))?;
     Ok(())
 }
 
@@ -255,7 +254,20 @@ fn cached_lan_ips(engine: &Engine) -> Vec<String> {
 fn build_snapshot(engine: &Engine) -> EngineSnapshot {
     let lan_ips = cached_lan_ips(engine);
     let fp_hex = hex_encode(&engine.id.fingerprint);
-    let st = engine.shared.lock().unwrap();
+    let mut st = engine.shared.lock().unwrap();
+    // Prune offers whose receiver task timed out or disconnected before the user responded.
+    let closed_ids: Vec<String> = st
+        .pending
+        .iter()
+        .filter(|(_, tx)| tx.is_closed())
+        .map(|(id, _)| id.clone())
+        .collect();
+    if !closed_ids.is_empty() {
+        for id in &closed_ids {
+            st.pending.remove(id);
+        }
+        st.incoming.retain(|o| !closed_ids.contains(&o.id));
+    }
     let pairing_uri = encode_pairing_uri(
         lan_ips.first().map(|s| s.as_str()).unwrap_or("127.0.0.1"),
         engine.port,
@@ -347,7 +359,6 @@ pub fn init_engine(
         while let Some(ev) = evt_rx.recv().await {
             let mut st = evt_shared.lock().unwrap();
             match ev {
-                EngineEvent::IncomingOffer { .. } => {}
                 EngineEvent::Progress {
                     direction,
                     peer_name,
@@ -474,6 +485,7 @@ pub fn init_engine(
         port,
         settings_path,
         live_out_dir,
+        evt_tx,
         discovery: Mutex::new(Some(disc)),
         lan_ips_cache: Mutex::new((
             std::time::Instant::now(),
@@ -481,7 +493,6 @@ pub fn init_engine(
         )),
         shared,
     };
-    let _ = evt_tx;
     let _ = ENGINE.set(engine);
     Ok(build_snapshot(ENGINE.get().unwrap()))
 }
@@ -583,6 +594,9 @@ pub fn send_paths(target: String, paths: Vec<String>, pin_fp: Option<String>) ->
     let (addr, pinned_fp) = resolve_target(&target, pin_fp)?;
     let (settings, control) = {
         let mut st = eng.shared.lock().unwrap();
+        if st.active_control.is_some() {
+            bail!("a transfer is already in progress");
+        }
         let ctrl = TransferControl::default();
         st.active_control = Some(ctrl.clone());
         st.last_error = None;
@@ -590,68 +604,7 @@ pub fn send_paths(target: String, paths: Vec<String>, pin_fp: Option<String>) ->
         (st.settings.clone(), ctrl)
     };
 
-    let (evt_tx, mut evt_rx) = mpsc::unbounded_channel();
-    let shared = eng.shared.clone();
-    eng.rt.spawn(async move {
-        while let Some(ev) = evt_rx.recv().await {
-            let mut st = shared.lock().unwrap();
-            match ev {
-                EngineEvent::Progress {
-                    direction,
-                    peer_name,
-                    done_bytes,
-                    total_bytes,
-                    done_files,
-                    total_files,
-                    bytes_per_sec,
-                    eta_secs,
-                    files,
-                } => {
-                    let paused = st.progress.as_ref().map(|p| p.paused).unwrap_or(false);
-                    st.progress = Some(ProgressView {
-                        direction: match direction {
-                            TransferDirection::Send => "send".into(),
-                            TransferDirection::Receive => "receive".into(),
-                        },
-                        peer_name,
-                        done_bytes,
-                        total_bytes,
-                        done_files: done_files as u32,
-                        total_files: total_files as u32,
-                        bytes_per_sec,
-                        eta_secs,
-                        paused,
-                        files: files
-                            .into_iter()
-                            .map(|f| FileProgressView {
-                                rel_path: f.rel_path,
-                                done_bytes: f.done_bytes,
-                                total_bytes: f.total_bytes,
-                                completed: f.completed,
-                            })
-                            .collect(),
-                    });
-                }
-                EngineEvent::Completed {
-                    peer_name,
-                    files,
-                    bytes,
-                    ..
-                } => {
-                    st.progress = None;
-                    st.active_control = None;
-                    st.last_status = Some(format!("Sent {files} file(s) ({bytes} B) to {peer_name}"));
-                }
-                EngineEvent::Error { message } => {
-                    st.progress = None;
-                    st.active_control = None;
-                    st.last_error = Some(message);
-                }
-                _ => {}
-            }
-        }
-    });
-
+    let evt_tx = eng.evt_tx.clone();
     let id = eng.id.clone();
     let shared_err = eng.shared.clone();
     let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();

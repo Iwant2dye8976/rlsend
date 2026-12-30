@@ -79,10 +79,8 @@ impl TrustStore {
         let tmp = self.path.with_extension("json.tmp");
         let data = serde_json::to_vec_pretty(map)?;
         fs::write(&tmp, data).with_context(|| format!("write {}", tmp.display()))?;
-        if self.path.exists() {
-            let _ = fs::remove_file(&self.path);
-        }
-        fs::rename(&tmp, &self.path).with_context(|| format!("rename {}", self.path.display()))?;
+        crate::path_safe::atomic_replace(&tmp, &self.path)
+            .with_context(|| format!("replace {}", self.path.display()))?;
         Ok(())
     }
 }

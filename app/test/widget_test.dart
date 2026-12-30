@@ -205,8 +205,6 @@ void main() {
           body: SingleChildScrollView(
             child: TransferProgressPanel(
               progress: progress,
-              onTogglePause: () {},
-              onCancel: () {},
             ),
           ),
         ),
@@ -214,8 +212,7 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(find.text('Receiving from laptop'), findsOneWidget);
-    expect(find.text('3s left'), findsOneWidget);
+    expect(find.text('Items (2)'), findsOneWidget);
     expect(find.text('notes.txt'), findsOneWidget);
     expect(find.text('archive'), findsOneWidget);
     expect(find.text('one.bin'), findsNothing);
