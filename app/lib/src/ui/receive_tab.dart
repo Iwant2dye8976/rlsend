@@ -13,6 +13,7 @@ class ReceiveTab extends StatelessWidget {
   const ReceiveTab({
     super.key,
     required this.snap,
+    this.progressOverride,
     required this.hasAllFilesAccess,
     required this.nameCtrl,
     required this.outDirCtrl,
@@ -26,6 +27,7 @@ class ReceiveTab extends StatelessWidget {
   });
 
   final api.EngineSnapshot snap;
+  final api.ProgressView? progressOverride;
   final bool hasAllFilesAccess;
   final TextEditingController nameCtrl;
   final TextEditingController outDirCtrl;
@@ -43,7 +45,7 @@ class ReceiveTab extends StatelessWidget {
     final warning = RlsendColors.warningColor(brightness);
     final success = RlsendColors.successColor(brightness);
     final danger = RlsendColors.dangerColor(brightness);
-    final progress = snap.progress;
+    final progress = progressOverride ?? snap.progress;
     final showReceiveProgress =
         progress != null && progress.direction == 'receive';
 

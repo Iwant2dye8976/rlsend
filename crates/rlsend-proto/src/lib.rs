@@ -77,6 +77,8 @@ pub struct ProgressSync {
     pub done_bytes: u64,
     pub bytes_per_sec: u64,
     pub eta_secs: Option<u64>,
+    #[serde(default)]
+    pub paused: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -426,6 +428,7 @@ mod tests {
                 done_bytes: 4096,
                 bytes_per_sec: 1024,
                 eta_secs: Some(3),
+                paused: true,
             }),
             Frame::ChunkBatch(vec![
                 ChunkFrame {

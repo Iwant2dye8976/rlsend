@@ -10,9 +10,14 @@ class SendTab extends StatelessWidget {
   const SendTab({
     super.key,
     required this.snap,
+    this.progressOverride,
     required this.dragging,
+    this.preparing = false,
     required this.refreshingPeers,
     required this.selectedPaths,
+    this.folderFilesCache = const {},
+    this.expandedFolders = const {},
+    this.excludedPaths = const {},
     required this.selectedScrollCtrl,
     required this.targetCtrl,
     required this.cancelledItemKeys,
@@ -26,6 +31,9 @@ class SendTab extends StatelessWidget {
     required this.onPickFolder,
     required this.onClearAll,
     required this.onRemovePath,
+    this.onToggleSelectPath,
+    this.onToggleSelectNestedFile,
+    this.onToggleExpandFolder,
     required this.onCancelItem,
     required this.onRefreshPeers,
     required this.onSendTo,
@@ -33,9 +41,14 @@ class SendTab extends StatelessWidget {
   });
 
   final api.EngineSnapshot snap;
+  final api.ProgressView? progressOverride;
   final bool dragging;
+  final bool preparing;
   final bool refreshingPeers;
   final List<String> selectedPaths;
+  final Map<String, List<String>> folderFilesCache;
+  final Set<String> expandedFolders;
+  final Set<String> excludedPaths;
   final ScrollController selectedScrollCtrl;
   final TextEditingController targetCtrl;
   final Set<String> cancelledItemKeys;
@@ -49,6 +62,10 @@ class SendTab extends StatelessWidget {
   final VoidCallback onPickFolder;
   final VoidCallback onClearAll;
   final void Function(String path) onRemovePath;
+  final void Function(String path, bool selected)? onToggleSelectPath;
+  final void Function(String folderPath, String filePath, bool selected)?
+      onToggleSelectNestedFile;
+  final void Function(String folderPath)? onToggleExpandFolder;
   final void Function(TransferGroupItem item) onCancelItem;
   final VoidCallback onRefreshPeers;
   final void Function(String target, {String? pinFp}) onSendTo;
@@ -59,7 +76,7 @@ class SendTab extends StatelessWidget {
     final brightness = Theme.of(context).brightness;
     final accent = RlsendColors.accent(brightness);
     final danger = RlsendColors.dangerColor(brightness);
-    final progress = snap.progress;
+    final progress = progressOverride ?? snap.progress;
     final activeSendProgress =
         (progress != null && progress.direction == 'send') ? progress : null;
 
@@ -216,6 +233,23 @@ class SendTab extends StatelessWidget {
                       ),
                   ],
                 ),
+                if (preparing) ...[
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      const SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        'Preparing folder(s)... Send will enable when ready.',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ],
+                  ),
+                ],
                 const SizedBox(height: 8),
                 ConstrainedBox(
                   constraints: const BoxConstraints(maxHeight: 340),
@@ -390,9 +424,10 @@ class SendTab extends StatelessWidget {
               ),
               const SizedBox(width: 8),
               FilledButton.icon(
-                onPressed: () => onSendTo(targetCtrl.text.trim()),
+                onPressed:
+                    preparing ? null : () => onSendTo(targetCtrl.text.trim()),
                 icon: const Icon(Icons.north_east_rounded, size: 17),
-                label: const Text('Send'),
+                label: Text(preparing ? 'Preparing...' : 'Send'),
               ),
             ],
           ),
@@ -409,78 +444,159 @@ class SendTab extends StatelessWidget {
   }) {
     final isFolder = isFolderPath(path);
     final name = basenameOf(path);
+    final nested = isFolder ? folderFilesCache[path] : null;
+    final expanded = isFolder && expandedFolders.contains(path);
+    final includedCount = nested == null
+        ? 0
+        : nested.where((f) => !excludedPaths.contains(f)).length;
+    final bool? checkValue = isFolder && nested != null && nested.isNotEmpty
+        ? (includedCount == 0
+            ? false
+            : includedCount == nested.length
+                ? true
+                : null)
+        : !excludedPaths.contains(path);
     final visual = visualForItem(
       name,
       isFolder: isFolder,
       brightness: brightness,
+      expanded: expanded,
     );
+    final folderSubtitle = isFolder && nested != null
+        ? '$includedCount/${nested.length} files selected · $path'
+        : (queuedHint ? 'Added · send again to transfer · $path' : path);
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
       decoration: BoxDecoration(
         color: RlsendColors.muted(brightness),
         borderRadius: BorderRadius.circular(10),
         border: Border.all(color: RlsendColors.border(brightness)),
       ),
-      child: Row(
+      child: Column(
         children: [
-          Container(
-            width: 32,
-            height: 32,
-            decoration: BoxDecoration(
-              color: RlsendColors.softTint(visual.color, brightness),
-              borderRadius: BorderRadius.circular(8),
-            ),
-            child: Icon(visual.icon, color: visual.color, size: 17),
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  name,
-                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                        fontWeight: FontWeight.w600,
-                      ),
-                  overflow: TextOverflow.ellipsis,
+          Row(
+            children: [
+              if (onToggleSelectPath != null)
+                Checkbox(
+                  tristate: isFolder && nested != null && nested.isNotEmpty,
+                  value: checkValue,
+                  visualDensity: VisualDensity.compact,
+                  onChanged: (v) => onToggleSelectPath!(path, v ?? false),
                 ),
-                Text(
-                  queuedHint ? 'Added · send again to transfer · $path' : path,
-                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                        fontSize: 11.5,
-                      ),
-                  overflow: TextOverflow.ellipsis,
+              Container(
+                width: 32,
+                height: 32,
+                decoration: BoxDecoration(
+                  color: RlsendColors.softTint(visual.color, brightness),
+                  borderRadius: BorderRadius.circular(8),
                 ),
-              ],
-            ),
+                child: Icon(visual.icon, color: visual.color, size: 17),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: InkWell(
+                  onTap: isFolder && nested != null && onToggleExpandFolder != null
+                      ? () => onToggleExpandFolder!(path)
+                      : null,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        name,
+                        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                              fontWeight: FontWeight.w600,
+                            ),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      Text(
+                        folderSubtitle,
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                              fontSize: 11.5,
+                            ),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                decoration: BoxDecoration(
+                  color: RlsendColors.softTint(visual.color, brightness),
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Text(
+                  visual.kindLabel,
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w600,
+                    color: visual.color,
+                  ),
+                ),
+              ),
+              if (isFolder && nested != null && onToggleExpandFolder != null)
+                IconButton(
+                  tooltip: expanded ? 'Collapse folder' : 'Choose files in folder',
+                  style: IconButton.styleFrom(
+                    minimumSize: const Size(32, 32),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  icon: Icon(
+                    expanded
+                        ? Icons.expand_less_rounded
+                        : Icons.expand_more_rounded,
+                    size: 18,
+                  ),
+                  onPressed: () => onToggleExpandFolder!(path),
+                ),
+              const SizedBox(width: 2),
+              IconButton(
+                tooltip: isFolder ? 'Remove folder' : 'Remove file',
+                style: IconButton.styleFrom(
+                  minimumSize: const Size(32, 32),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                icon: const Icon(Icons.close_rounded, size: 17),
+                color: RlsendColors.mutedFg(brightness),
+                onPressed: () => onRemovePath(path),
+              ),
+            ],
           ),
-          const SizedBox(width: 6),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-            decoration: BoxDecoration(
-              color: RlsendColors.softTint(visual.color, brightness),
-              borderRadius: BorderRadius.circular(6),
-            ),
-            child: Text(
-              visual.kindLabel,
-              style: TextStyle(
-                fontSize: 10.5,
-                fontWeight: FontWeight.w600,
-                color: visual.color,
+          if (expanded && nested != null && nested.isNotEmpty) ...[
+            const Divider(),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 180),
+              child: ListView.builder(
+                shrinkWrap: true,
+                itemCount: nested.length,
+                itemBuilder: (ctx, idx) {
+                  final f = nested[idx];
+                  final rel = f.startsWith(path)
+                      ? f.substring(path.length).replaceFirst(RegExp(r'^[\\/]+'), '')
+                      : basenameOf(f);
+                  final checked = !excludedPaths.contains(f);
+                  return CheckboxListTile(
+                    dense: true,
+                    contentPadding: const EdgeInsets.only(left: 24, right: 8),
+                    controlAffinity: ListTileControlAffinity.leading,
+                    value: checked,
+                    title: Text(
+                      rel,
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            color: RlsendColors.fg(brightness),
+                          ),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    onChanged: onToggleSelectNestedFile == null
+                        ? null
+                        : (v) =>
+                            onToggleSelectNestedFile!(path, f, v ?? false),
+                  );
+                },
               ),
             ),
-          ),
-          const SizedBox(width: 2),
-          IconButton(
-            tooltip: isFolder ? 'Remove folder' : 'Remove file',
-            style: IconButton.styleFrom(
-              minimumSize: const Size(32, 32),
-              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            ),
-            icon: const Icon(Icons.close_rounded, size: 17),
-            color: RlsendColors.mutedFg(brightness),
-            onPressed: () => onRemovePath(path),
-          ),
+          ],
         ],
       ),
     );
@@ -586,10 +702,11 @@ class SendTab extends StatelessWidget {
             ),
             const SizedBox(width: 8),
             FilledButton.icon(
-              onPressed: () =>
-                  onSendTo('${p.ip}:${p.port}', pinFp: p.fingerprint),
+              onPressed: preparing
+                  ? null
+                  : () => onSendTo('${p.ip}:${p.port}', pinFp: p.fingerprint),
               icon: const Icon(Icons.north_east_rounded, size: 16),
-              label: const Text('Send'),
+              label: Text(preparing ? 'Preparing...' : 'Send'),
             ),
           ],
         ),

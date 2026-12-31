@@ -249,6 +249,7 @@ async fn main() -> Result<()> {
                     trust_store: Some(trust),
                     approve: None,
                     events: None,
+                    on_control: None,
                 },
             )
             .await?;

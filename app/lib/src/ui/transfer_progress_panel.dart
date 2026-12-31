@@ -125,7 +125,7 @@ class StickyProgressBar extends StatelessWidget {
     final done = progress.doneBytes.toDouble();
     final frac = total > 0 ? (done / total).clamp(0.0, 1.0) : 0.0;
     final pct = (frac * 100).round();
-    final speed = progress.bytesPerSec.toDouble();
+    final speed = progress.paused ? 0.0 : progress.bytesPerSec.toDouble();
     final isComplete =
         progress.totalFiles > 0 && progress.doneFiles >= progress.totalFiles;
 
@@ -183,9 +183,13 @@ class StickyProgressBar extends StatelessWidget {
                               child: Text(
                                 isComplete
                                     ? (isSend ? 'Sent' : 'Received')
-                                    : (isSend
-                                        ? 'Sending to ${progress.peerName}'
-                                        : 'Receiving from ${progress.peerName}'),
+                                    : progress.paused
+                                        ? (isSend
+                                            ? 'Paused sending to ${progress.peerName}'
+                                            : 'Paused receiving from ${progress.peerName}')
+                                        : (isSend
+                                            ? 'Sending to ${progress.peerName}'
+                                            : 'Receiving from ${progress.peerName}'),
                                 style: Theme.of(context)
                                     .textTheme
                                     .bodyMedium
@@ -230,41 +234,32 @@ class StickyProgressBar extends StatelessWidget {
                       ],
                     ),
                   ),
-                  if (isSend) ...[
-                    const SizedBox(width: 6),
-                    IconButton(
-                      tooltip: progress.paused ? 'Resume transfer' : 'Pause transfer',
-                      style: IconButton.styleFrom(
-                        minimumSize: const Size(34, 34),
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                      ),
-                      icon: Icon(
-                        progress.paused
-                            ? Icons.play_arrow_rounded
-                            : Icons.pause_rounded,
-                        size: 18,
-                      ),
-                      color: RlsendColors.fg(brightness),
-                      onPressed: onTogglePause,
+                  const SizedBox(width: 6),
+                  IconButton(
+                    tooltip: progress.paused ? 'Resume transfer' : 'Pause transfer',
+                    style: IconButton.styleFrom(
+                      minimumSize: const Size(34, 34),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                     ),
-                    IconButton(
-                      tooltip: 'Cancel all',
-                      style: IconButton.styleFrom(
-                        minimumSize: const Size(34, 34),
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                      ),
-                      icon: const Icon(Icons.stop_circle_outlined, size: 18),
-                      color: danger,
-                      onPressed: onCancel,
-                    ),
-                  ] else ...[
-                    const SizedBox(width: 4),
-                    Icon(
-                      Icons.chevron_right_rounded,
+                    icon: Icon(
+                      progress.paused
+                          ? Icons.play_arrow_rounded
+                          : Icons.pause_rounded,
                       size: 18,
-                      color: RlsendColors.mutedFg(brightness),
                     ),
-                  ],
+                    color: RlsendColors.fg(brightness),
+                    onPressed: onTogglePause,
+                  ),
+                  IconButton(
+                    tooltip: 'Cancel all',
+                    style: IconButton.styleFrom(
+                      minimumSize: const Size(34, 34),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    icon: const Icon(Icons.stop_circle_outlined, size: 18),
+                    color: danger,
+                    onPressed: onCancel,
+                  ),
                 ],
               ),
             ),

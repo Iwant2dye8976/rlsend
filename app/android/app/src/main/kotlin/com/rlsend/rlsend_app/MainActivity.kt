@@ -1,6 +1,7 @@
 package com.rlsend.rlsend_app
 
 import android.Manifest
+import android.app.DownloadManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -20,6 +21,8 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.webkit.MimeTypeMap
+import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -107,6 +110,14 @@ class MainActivity : FlutterActivity() {
                         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                         nm?.cancel(TRANSFER_NOTIFICATION_ID)
                         result.success(null)
+                    }
+                    "openFile" -> {
+                        val path = call.argument<String>("path")
+                        result.success(!path.isNullOrBlank() && openLocalFile(path))
+                    }
+                    "openFolder" -> {
+                        val path = call.argument<String>("path")
+                        result.success(!path.isNullOrBlank() && openLocalFolder(path))
                     }
                     else -> result.notImplemented()
                 }
@@ -212,6 +223,58 @@ class MainActivity : FlutterActivity() {
         super.onDestroy()
     }
 
+    private fun openLocalFile(path: String): Boolean {
+        return try {
+            val file = File(path)
+            if (!file.exists()) return false
+            if (file.isDirectory) return openLocalFolder(path)
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            val mime = MimeTypeMap.getSingleton()
+                .getMimeTypeFromExtension(file.extension.lowercase())
+                ?: "*/*"
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun openLocalFolder(path: String): Boolean {
+        val dir = File(path).let { if (it.isFile) it.parentFile ?: it else it }
+        val extRoot = Environment.getExternalStorageDirectory().absolutePath
+        if (dir.absolutePath.startsWith(extRoot)) {
+            val rel = dir.absolutePath.removePrefix(extRoot).trimStart('/')
+            val docId = if (rel.isEmpty()) "primary:" else "primary:$rel"
+            try {
+                val uri = DocumentsContract.buildDocumentUri(
+                    "com.android.externalstorage.documents",
+                    docId
+                )
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, DocumentsContract.Document.MIME_TYPE_DIR)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(intent)
+                return true
+            } catch (_: Exception) {
+                // Fall through to Downloads app on ROMs without a DocumentsUI folder handler.
+            }
+        }
+        return try {
+            val intent = Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun readDeviceName(context: Context): String {
         val candidates = listOfNotNull(
             try {
@@ -307,6 +370,29 @@ class MainActivity : FlutterActivity() {
             "file" -> return readablePathOrNull(uri.path)
             "content" -> {}
             else -> return null
+        }
+
+        if (DocumentsContract.isTreeUri(uri) &&
+            uri.authority == "com.android.externalstorage.documents"
+        ) {
+            val treeId = DocumentsContract.getTreeDocumentId(uri)
+            val parts = treeId.split(":", limit = 2)
+            if (parts.size == 2) {
+                val vol = parts[0]
+                val rel = parts[1].trimStart('/')
+                val candidate = if (vol.equals("primary", ignoreCase = true)) {
+                    if (rel.isEmpty()) {
+                        Environment.getExternalStorageDirectory().absolutePath
+                    } else {
+                        "${Environment.getExternalStorageDirectory()}/$rel"
+                    }
+                } else {
+                    if (rel.isEmpty()) "/storage/$vol" else "/storage/$vol/$rel"
+                }
+                val dir = File(candidate)
+                if (dir.exists() && dir.isDirectory) return dir.absolutePath
+            }
+            return null
         }
 
         if (DocumentsContract.isDocumentUri(context, uri)) {

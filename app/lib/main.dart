@@ -43,6 +43,58 @@ Future<void> main() async {
   runApp(RlsendApp(bootError: bootError));
 }
 
+class ReceiveCompleteDialog extends StatelessWidget {
+  const ReceiveCompleteDialog({
+    super.key,
+    required this.message,
+    required this.outDir,
+    required this.onOpen,
+    required this.onShowInFolder,
+    required this.onClose,
+  });
+
+  final String message;
+  final String outDir;
+  final VoidCallback onOpen;
+  final VoidCallback onShowInFolder;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Transfer complete'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(message),
+          const SizedBox(height: 6),
+          Text(
+            outDir,
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: onClose,
+          child: const Text('Close'),
+        ),
+        OutlinedButton.icon(
+          onPressed: onShowInFolder,
+          icon: const Icon(Icons.folder_open_rounded, size: 17),
+          label: const Text('Show in folder'),
+        ),
+        FilledButton.icon(
+          onPressed: onOpen,
+          icon: const Icon(Icons.file_open_rounded, size: 17),
+          label: const Text('Open'),
+        ),
+      ],
+    );
+  }
+}
+
 class RlsendApp extends StatelessWidget {
   const RlsendApp({super.key, this.bootError});
   final Object? bootError;
@@ -72,6 +124,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Timer? _poll;
   bool _disposed = false;
   api.EngineSnapshot? _snap;
+  api.ProgressView? _sendProgress;
+  api.ProgressView? _recvProgress;
   String? _error;
   bool _dragging = false;
   bool _hasAllFilesAccess = true;
@@ -79,8 +133,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   final List<String> _selectedPaths = [];
   final Set<String> _selectedFolders = {};
   final Map<String, bool> _isDirCache = {};
+  final Map<String, List<String>> _folderFilesCache = {};
+  final Set<String> _expandedFolders = {};
+  final Set<String> _excludedPaths = {};
+  int _scanningCount = 0;
   final Set<String> _cancelledItemKeys = {};
   bool _hadActiveProgress = false;
+  List<String> _lastReceiveFiles = const [];
+  bool _receiveDialogOpen = false;
   bool _refreshInFlight = false;
   bool _refreshingPeers = false;
 
@@ -194,8 +254,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (_disposed) return;
     _poll?.cancel();
     final snap = _snap;
-    final busy = snap != null &&
-        (snap.progress != null || snap.incomingOffers.isNotEmpty);
+    final busy = (snap != null && snap.incomingOffers.isNotEmpty) ||
+        _sendProgress != null ||
+        _recvProgress != null ||
+        (snap?.progress != null);
     _poll = Timer(busy ? _activePollInterval : _idlePollInterval, () async {
       await _refresh();
       _scheduleNextPoll();
@@ -251,7 +313,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     required bool justFinished,
   }) {
     if (!Platform.isAndroid) return;
-    final p = snap.progress;
+    final p = _sendProgress ?? _recvProgress ?? snap.progress;
     if (p != null) {
       final isSend = p.direction == 'send';
       final total = p.totalBytes.toDouble();
@@ -313,14 +375,29 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   void _applySnapshot(api.EngineSnapshot snap) {
-    final prevProgress = _snap?.progress;
-    final hasProgress = snap.progress != null;
+    final prevSendProgress = _sendProgress;
+    final nextSendProgress = getDirectionProgress(isSend: true) ??
+        (snap.progress?.direction == 'send' ? snap.progress : null);
+    final nextRecvProgress = getDirectionProgress(isSend: false) ??
+        (snap.progress?.direction == 'receive' ? snap.progress : null);
+    final hasProgress = nextSendProgress != null || nextRecvProgress != null;
     final justFinished = _hadActiveProgress && !hasProgress;
-    final isActiveSend = snap.progress?.direction == 'send';
+    final isActiveSend = nextSendProgress != null;
     final statusChanged =
         snap.lastStatus != null && snap.lastStatus != _lastSeenStatus;
     final errorChanged =
         snap.lastError != null && snap.lastError != _lastSeenError;
+    if (nextRecvProgress != null) {
+      _lastReceiveFiles = nextRecvProgress.files.map((f) => f.relPath).toList();
+    }
+    final receiveCompleted = statusChanged &&
+        !errorChanged &&
+        RegExp(r'^Received \d+ file\(s\)').hasMatch(snap.lastStatus!);
+    final completedReceiveFiles =
+        receiveCompleted ? List<String>.of(_lastReceiveFiles) : const <String>[];
+    if (receiveCompleted) {
+      _lastReceiveFiles = const [];
+    }
 
     setState(() {
       if (justFinished) {
@@ -328,6 +405,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       }
       _hadActiveProgress = hasProgress;
       _snap = snap;
+      _sendProgress = nextSendProgress;
+      _recvProgress = nextRecvProgress;
       if (!_settingsLoaded && snap.ready) {
         _nameCtrl.text = snap.settings.deviceName;
         _outDirCtrl.text = snap.settings.outDir;
@@ -354,9 +433,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               ? NotificationTone.error
               : NotificationTone.success,
         );
-      } else if (prevProgress == null && isActiveSend) {
+      } else if (prevSendProgress == null && nextSendProgress != null) {
         _showNotification(
-          'Sending ${snap.progress!.totalFiles} item(s) to ${snap.progress!.peerName}...',
+          'Sending ${nextSendProgress.totalFiles} item(s) to ${nextSendProgress.peerName}...',
           tone: NotificationTone.active,
           persistent: true,
         );
@@ -364,6 +443,140 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     });
 
     _syncAndroidTransferNotification(snap, justFinished: justFinished);
+    if (receiveCompleted && !_receiveDialogOpen) {
+      _showReceiveCompletedDialog(
+        message: humanizeStatusMessage(snap.lastStatus!),
+        outDir: snap.settings.outDir,
+        relPaths: completedReceiveFiles,
+      );
+    }
+  }
+
+  String _joinOutPath(String outDir, String relPath) {
+    final cleanRel = relPath.replaceAll('/', Platform.pathSeparator);
+    final sep = outDir.endsWith(Platform.pathSeparator) ? '' : Platform.pathSeparator;
+    return '$outDir$sep$cleanRel';
+  }
+
+  String? _resolveFileToOpen(String outDir, List<String> relPaths) {
+    if (relPaths.isNotEmpty) {
+      final candidate = _joinOutPath(outDir, relPaths.first);
+      if (File(candidate).existsSync()) return candidate;
+    }
+    try {
+      final dir = Directory(outDir);
+      if (!dir.existsSync()) return null;
+      File? newest;
+      DateTime? newestAt;
+      for (final entity in dir.listSync(recursive: true, followLinks: false)) {
+        if (entity is! File) continue;
+        final path = entity.path;
+        if (path.endsWith('.rlsend.part') || path.endsWith('.rlsend.state')) {
+          continue;
+        }
+        final modified = entity.statSync().modified;
+        if (newestAt == null || modified.isAfter(newestAt)) {
+          newest = entity;
+          newestAt = modified;
+        }
+      }
+      return newest?.path;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _openReceivedTarget(String outDir, List<String> relPaths) async {
+    final fileTarget = _resolveFileToOpen(outDir, relPaths);
+    final target = fileTarget ?? outDir;
+    try {
+      if (Platform.isAndroid) {
+        final method = fileTarget != null ? 'openFile' : 'openFolder';
+        final ok = await _storageChannel.invokeMethod<bool>(method, {'path': target}) ?? false;
+        if (!ok) _snack('Saved to $outDir');
+        return;
+      }
+      if (Platform.isWindows) {
+        if (fileTarget != null) {
+          await Process.run(
+            'powershell.exe',
+            [
+              '-NoProfile',
+              '-NonInteractive',
+              '-WindowStyle',
+              'Hidden',
+              '-Command',
+              r'Start-Process -FilePath $env:RLSEND_OPEN',
+            ],
+            environment: {'RLSEND_OPEN': fileTarget},
+          );
+        } else {
+          await Process.run('explorer.exe', [outDir]);
+        }
+      } else if (Platform.isMacOS) {
+        await Process.run('open', [target]);
+      } else {
+        await Process.run('xdg-open', [target]);
+      }
+    } catch (e) {
+      _snack('Could not open: $e', tone: NotificationTone.error);
+    }
+  }
+
+  Future<void> _showInFolder(String outDir, List<String> relPaths) async {
+    final singleFile = relPaths.length == 1 ? _joinOutPath(outDir, relPaths.first) : null;
+    try {
+      if (Platform.isAndroid) {
+        final ok = await _storageChannel.invokeMethod<bool>('openFolder', {'path': outDir}) ?? false;
+        if (!ok) _snack('Saved to $outDir');
+        return;
+      }
+      if (Platform.isWindows) {
+        if (singleFile != null && File(singleFile).existsSync()) {
+          await Process.run('explorer.exe', ['/select,', singleFile]);
+        } else {
+          await Process.run('explorer.exe', [outDir]);
+        }
+      } else if (Platform.isMacOS) {
+        if (singleFile != null && File(singleFile).existsSync()) {
+          await Process.run('open', ['-R', singleFile]);
+        } else {
+          await Process.run('open', [outDir]);
+        }
+      } else {
+        await Process.run('xdg-open', [outDir]);
+      }
+    } catch (e) {
+      _snack('Could not open folder: $e', tone: NotificationTone.error);
+    }
+  }
+
+  Future<void> _showReceiveCompletedDialog({
+    required String message,
+    required String outDir,
+    required List<String> relPaths,
+  }) async {
+    _receiveDialogOpen = true;
+    try {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => ReceiveCompleteDialog(
+          message: message,
+          outDir: outDir,
+          onOpen: () {
+            Navigator.pop(ctx);
+            _openReceivedTarget(outDir, relPaths);
+          },
+          onShowInFolder: () {
+            Navigator.pop(ctx);
+            _showInFolder(outDir, relPaths);
+          },
+          onClose: () => Navigator.pop(ctx),
+        ),
+      );
+    } finally {
+      _receiveDialogOpen = false;
+    }
   }
 
   @override
@@ -481,22 +694,164 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     });
   }
 
-  Future<void> _pickFolder() async {
-    final uri = await FilePicker.pickDirectory();
-    if (uri == null) return;
-    final dir = uri.isScheme('file') ? uri.toFilePath() : uri.toString();
+  Future<void> _scanAndCacheFolder(String dir) async {
+    setState(() => _scanningCount++);
+    try {
+      final d = Directory(dir);
+      if (!await d.exists()) {
+        if (!mounted) return;
+        setState(() {
+          _selectedPaths.remove(dir);
+          _selectedFolders.remove(dir);
+          _isDirCache.remove(dir);
+          _folderFilesCache.remove(dir);
+          _expandedFolders.remove(dir);
+        });
+        _snack('Folder not found: $dir', tone: NotificationTone.error);
+        return;
+      }
+      final files = <String>[];
+      await for (final entity in d.list(recursive: true, followLinks: false)) {
+        if (entity is File) {
+          files.add(entity.path);
+        }
+      }
+      files.sort();
+      if (!mounted || !_selectedPaths.contains(dir)) return;
+      setState(() {
+        _folderFilesCache[dir] = files;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      _snack('Could not scan folder: $e', tone: NotificationTone.error);
+    } finally {
+      if (mounted) setState(() => _scanningCount--);
+    }
+  }
+
+  void _toggleSelectPath(String path, bool selected) {
     setState(() {
-      if (!_selectedPaths.contains(dir)) {
-        _selectedPaths.add(dir);
-        _selectedFolders.add(dir);
-        _isDirCache[dir] = true;
+      if (_isFolderPath(path)) {
+        final nested = _folderFilesCache[path] ?? const [];
+        if (selected) {
+          _excludedPaths.remove(path);
+          _excludedPaths.removeAll(nested);
+        } else {
+          _excludedPaths.add(path);
+          _excludedPaths.addAll(nested);
+        }
+      } else {
+        if (selected) {
+          _excludedPaths.remove(path);
+        } else {
+          _excludedPaths.add(path);
+        }
       }
     });
   }
 
+  void _toggleSelectNestedFile(String folderPath, String filePath, bool selected) {
+    setState(() {
+      if (selected) {
+        _excludedPaths.remove(filePath);
+      } else {
+        _excludedPaths.add(filePath);
+      }
+      final nested = _folderFilesCache[folderPath] ?? const [];
+      if (nested.isNotEmpty && nested.every((f) => _excludedPaths.contains(f))) {
+        _excludedPaths.add(folderPath);
+      } else {
+        _excludedPaths.remove(folderPath);
+      }
+    });
+  }
+
+  void _toggleExpandFolder(String path) {
+    setState(() {
+      if (!_expandedFolders.remove(path)) {
+        _expandedFolders.add(path);
+      }
+    });
+  }
+
+  List<String> _buildPathsToSend() {
+    final result = <String>[];
+    for (final p in _selectedPaths) {
+      if (_isFolderPath(p)) {
+        final nested = _folderFilesCache[p];
+        if (nested == null) {
+          if (!_excludedPaths.contains(p)) result.add(p);
+          continue;
+        }
+        final hasIncluded = nested.any((f) => !_excludedPaths.contains(f));
+        if (hasIncluded) {
+          // Always pass the folder root so nested relative paths are preserved on receive.
+          result.add(p);
+        }
+      } else if (!_excludedPaths.contains(p)) {
+        result.add(p);
+      }
+    }
+    return result;
+  }
+
+  List<String> _buildExcludedNestedFiles() {
+    final excluded = <String>[];
+    for (final p in _selectedPaths) {
+      if (!_isFolderPath(p)) continue;
+      final nested = _folderFilesCache[p];
+      if (nested == null) continue;
+      final hasIncluded = nested.any((f) => !_excludedPaths.contains(f));
+      if (!hasIncluded) continue;
+      for (final f in nested) {
+        if (_excludedPaths.contains(f)) excluded.add(f);
+      }
+    }
+    return excluded;
+  }
+
+  Future<void> _pickFolder() async {
+    final uri = await FilePicker.pickDirectory();
+    if (uri == null) return;
+    String? dir = uri.isScheme('file') ? uri.toFilePath() : uri.toString();
+    if (Platform.isAndroid && !uri.isScheme('file')) {
+      try {
+        dir = await _storageChannel.invokeMethod<String>(
+          'resolveContentUri',
+          {'uri': uri.toString()},
+        );
+      } catch (_) {
+        dir = null;
+      }
+      if (dir == null || dir.isEmpty) {
+        _snack(
+          'Could not access this folder. Grant "All files access" in Receive tab or pick a folder in internal storage.',
+          tone: NotificationTone.error,
+        );
+        return;
+      }
+    }
+    if (!mounted || _selectedPaths.contains(dir)) return;
+    setState(() {
+      _selectedPaths.add(dir!);
+      _selectedFolders.add(dir);
+      _isDirCache[dir] = true;
+    });
+    unawaited(_scanAndCacheFolder(dir));
+  }
+
   Future<void> _sendTo(String target, {String? pinFp}) async {
-    if (_selectedPaths.isEmpty) {
-      _snack('Select or drop files/folders first.');
+    if (_scanningCount > 0) {
+      _snack('Preparing folder(s), please wait...');
+      return;
+    }
+    final pathsToSend = _buildPathsToSend();
+    if (pathsToSend.isEmpty) {
+      _snack(
+        _selectedPaths.isEmpty
+            ? 'Select or drop files/folders first.'
+            : 'Select at least one file to send.',
+      );
       return;
     }
     final trimmed = target.trim();
@@ -517,13 +872,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
     setState(() => _cancelledItemKeys.clear());
     try {
+      setNextSendExcludes(_buildExcludedNestedFiles());
       await api.sendPaths(
         target: target.trim(),
-        paths: List.of(_selectedPaths),
+        paths: pathsToSend,
         pinFp: pinFp,
       );
       _snack(
-        'Sending ${_selectedPaths.length} item(s)...',
+        'Sending ${pathsToSend.length} item(s)...',
         tone: NotificationTone.active,
         persistent: true,
       );
@@ -598,10 +954,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final success = RlsendColors.successColor(brightness);
     final wide = MediaQuery.sizeOf(context).width >= 720;
     final snap = _snap;
-    final progress = snap?.progress;
+    final sendProgress = _sendProgress;
+    final recvProgress = _recvProgress;
     final offerBadge = snap?.incomingOffers.length ?? 0;
-    final activeReceive = progress?.direction == 'receive';
-    final activeSend = progress?.direction == 'send';
+    final activeReceive = recvProgress != null;
+    final activeSend = sendProgress != null;
 
     final body = _error != null
         ? Center(
@@ -624,9 +981,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             : switch (_tab) {
                 0 => SendTab(
                     snap: snap,
+                    progressOverride: sendProgress,
                     dragging: _dragging,
+                    preparing: _scanningCount > 0,
                     refreshingPeers: _refreshingPeers,
                     selectedPaths: _selectedPaths,
+                    folderFilesCache: _folderFilesCache,
+                    expandedFolders: _expandedFolders,
+                    excludedPaths: _excludedPaths,
                     selectedScrollCtrl: _selectedScrollCtrl,
                     targetCtrl: _targetCtrl,
                     cancelledItemKeys: _cancelledItemKeys,
@@ -636,14 +998,22 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     onDragEntered: () => setState(() => _dragging = true),
                     onDragExited: () => setState(() => _dragging = false),
                     onDropFiles: (paths) {
+                      final addedFolders = <String>[];
                       setState(() {
                         _dragging = false;
                         for (final p in paths) {
                           if (!_selectedPaths.contains(p)) {
                             _selectedPaths.add(p);
+                            if (_isFolderPath(p)) {
+                              _selectedFolders.add(p);
+                              addedFolders.add(p);
+                            }
                           }
                         }
                       });
+                      for (final dir in addedFolders) {
+                        unawaited(_scanAndCacheFolder(dir));
+                      }
                     },
                     onPickFiles: _pickFiles,
                     onPickFolder: _pickFolder,
@@ -651,12 +1021,22 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                       _selectedPaths.clear();
                       _selectedFolders.clear();
                       _isDirCache.clear();
+                      _folderFilesCache.clear();
+                      _expandedFolders.clear();
+                      _excludedPaths.clear();
                     }),
                     onRemovePath: (path) => setState(() {
+                      final nested = _folderFilesCache.remove(path);
+                      if (nested != null) _excludedPaths.removeAll(nested);
                       _selectedPaths.remove(path);
                       _selectedFolders.remove(path);
                       _isDirCache.remove(path);
+                      _expandedFolders.remove(path);
+                      _excludedPaths.remove(path);
                     }),
+                    onToggleSelectPath: _toggleSelectPath,
+                    onToggleSelectNestedFile: _toggleSelectNestedFile,
+                    onToggleExpandFolder: _toggleExpandFolder,
                     onCancelItem: _cancelSingleItem,
                     onRefreshPeers: _refreshNearbyDevices,
                     onSendTo: _sendTo,
@@ -664,6 +1044,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   ),
                 1 => ReceiveTab(
                     snap: snap,
+                    progressOverride: recvProgress,
                     hasAllFilesAccess: _hasAllFilesAccess,
                     nameCtrl: _nameCtrl,
                     outDirCtrl: _outDirCtrl,
@@ -830,18 +1211,43 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           Expanded(
             child: Column(
               children: [
-                if (progress != null)
+                if (sendProgress != null)
                   StickyProgressBar(
-                    progress: progress,
-                    onTap: () => setState(
-                      () => _tab = progress.direction == 'receive' ? 1 : 0,
-                    ),
+                    progress: sendProgress,
+                    onTap: () => setState(() => _tab = 0),
                     onTogglePause: () async {
-                      await api.setPaused(paused: !progress.paused);
+                      if (!setTransferPaused(
+                        isSend: true,
+                        paused: !sendProgress.paused,
+                      )) {
+                        await api.setPaused(paused: !sendProgress.paused);
+                      }
                       await _refresh();
                     },
                     onCancel: () async {
-                      await api.cancelTransfer();
+                      if (!cancelTransferDirection(isSend: true)) {
+                        await api.cancelTransfer();
+                      }
+                      await _refresh();
+                    },
+                  ),
+                if (recvProgress != null)
+                  StickyProgressBar(
+                    progress: recvProgress,
+                    onTap: () => setState(() => _tab = 1),
+                    onTogglePause: () async {
+                      if (!setTransferPaused(
+                        isSend: false,
+                        paused: !recvProgress.paused,
+                      )) {
+                        await api.setPaused(paused: !recvProgress.paused);
+                      }
+                      await _refresh();
+                    },
+                    onCancel: () async {
+                      if (!cancelTransferDirection(isSend: false)) {
+                        await api.cancelTransfer();
+                      }
                       await _refresh();
                     },
                   ),

@@ -82,6 +82,7 @@ pub enum EngineEvent {
         total_files: usize,
         bytes_per_sec: u64,
         eta_secs: Option<u64>,
+        paused: bool,
         files: Vec<FileProgress>,
     },
     TextReceived {
@@ -106,6 +107,7 @@ struct ProgressTracker {
     started: Instant,
     paused_at: Option<Instant>,
     paused_total: Duration,
+    remote_paused: bool,
     pause_rx: Option<watch::Receiver<bool>>,
     last_emit: Instant,
     samples: VecDeque<(Instant, u64)>,
@@ -157,6 +159,7 @@ impl ProgressTracker {
             started: now,
             paused_at: None,
             paused_total: Duration::ZERO,
+            remote_paused: false,
             pause_rx,
             last_emit: now - PROGRESS_EMIT_INTERVAL,
             samples,
@@ -222,15 +225,30 @@ impl ProgressTracker {
         (self.done_bytes as f64 / secs) as u64
     }
 
-    fn apply_remote_progress(&mut self, sync: ProgressSync) {
+    fn apply_remote_progress(&mut self, sync: ProgressSync) -> bool {
+        let pause_changed = self.remote_paused != sync.paused;
+        self.remote_paused = sync.paused;
         self.remote_sync = Some(sync);
+        pause_changed
+    }
+
+    fn set_remote_paused(&mut self, paused: bool) -> bool {
+        if self.remote_paused == paused {
+            return false;
+        }
+        self.remote_paused = paused;
+        true
     }
 
     fn snapshot_sync(&mut self) -> ProgressSync {
         let now = Instant::now();
-        let bytes_per_sec = self.rolling_speed(now);
+        self.sync_pause(now);
+        let paused = self.paused_at.is_some() || self.remote_paused;
+        let bytes_per_sec = if paused { 0 } else { self.rolling_speed(now) };
         let remaining = self.total_bytes.saturating_sub(self.done_bytes);
-        let eta_secs = if remaining == 0 {
+        let eta_secs = if paused {
+            None
+        } else if remaining == 0 {
             Some(0)
         } else if bytes_per_sec > 0 {
             Some(remaining.div_ceil(bytes_per_sec))
@@ -241,6 +259,7 @@ impl ProgressTracker {
             done_bytes: self.done_bytes.min(self.total_bytes),
             bytes_per_sec,
             eta_secs,
+            paused,
         }
     }
 
@@ -283,16 +302,19 @@ impl ProgressTracker {
             return;
         }
         self.last_emit = now;
+        let paused = self.paused_at.is_some() || self.remote_paused;
         let (done_bytes, bytes_per_sec, eta_secs) = if let Some(ref remote) = self.remote_sync {
             (
                 remote.done_bytes.min(self.total_bytes),
-                remote.bytes_per_sec,
-                remote.eta_secs,
+                if paused { 0 } else { remote.bytes_per_sec },
+                if paused { None } else { remote.eta_secs },
             )
         } else {
-            let bps = self.rolling_speed(now);
+            let bps = if paused { 0 } else { self.rolling_speed(now) };
             let remaining = self.total_bytes.saturating_sub(self.done_bytes);
-            let eta = if remaining == 0 {
+            let eta = if paused {
+                None
+            } else if remaining == 0 {
                 Some(0)
             } else if bps > 0 {
                 Some(remaining.div_ceil(bps))
@@ -315,6 +337,7 @@ impl ProgressTracker {
             total_files: self.order.len().saturating_sub(self.cancelled.len()),
             bytes_per_sec,
             eta_secs,
+            paused,
             files,
         });
     }
@@ -331,8 +354,10 @@ pub type ApprovalFn = Arc<
 pub struct TransferControl {
     pause_tx: watch::Sender<bool>,
     cancel_tx: watch::Sender<bool>,
+    last_local_pause: Arc<std::sync::Mutex<Option<Instant>>>,
     cancelled_files: Arc<std::sync::Mutex<HashSet<u32>>>,
     cancelled_prefixes: Arc<std::sync::Mutex<Vec<String>>>,
+    excluded_paths: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 
 impl Default for TransferControl {
@@ -342,15 +367,33 @@ impl Default for TransferControl {
         Self {
             pause_tx,
             cancel_tx,
+            last_local_pause: Arc::new(std::sync::Mutex::new(None)),
             cancelled_files: Arc::new(std::sync::Mutex::new(HashSet::new())),
             cancelled_prefixes: Arc::new(std::sync::Mutex::new(Vec::new())),
+            excluded_paths: Arc::new(std::sync::Mutex::new(HashSet::new())),
         }
     }
 }
 
 impl TransferControl {
     pub fn set_paused(&self, paused: bool) {
+        *self.last_local_pause.lock().unwrap() = Some(Instant::now());
         self.pause_tx.send_replace(paused);
+    }
+
+    /// Applies a pause/resume request from the remote peer, ignoring stale frames
+    /// that arrive within 500ms of a local toggle.
+    fn set_remote_paused(&self, paused: bool) -> bool {
+        if *self.pause_tx.borrow() == paused {
+            return false;
+        }
+        if let Some(at) = *self.last_local_pause.lock().unwrap()
+            && at.elapsed() < Duration::from_millis(500)
+        {
+            return false;
+        }
+        self.pause_tx.send_replace(paused);
+        true
     }
 
     pub fn cancel(&self) {
@@ -359,6 +402,19 @@ impl TransferControl {
 
     pub fn cancel_file_id(&self, file_id: u32) {
         self.cancelled_files.lock().unwrap().insert(file_id);
+    }
+
+    /// Excludes specific file paths when scanning folders so partial selections
+    /// keep their nested subfolder structure intact.
+    pub fn exclude_paths(&self, paths: impl IntoIterator<Item = PathBuf>) {
+        let mut set = self.excluded_paths.lock().unwrap();
+        for p in paths {
+            set.insert(normalize_fs_key(&p));
+        }
+    }
+
+    fn excluded_snapshot(&self) -> HashSet<String> {
+        self.excluded_paths.lock().unwrap().clone()
     }
 
     /// Cancel a standalone file or an entire folder prefix (relative path using `/` or `\`).
@@ -389,6 +445,19 @@ impl TransferControl {
 
     pub fn is_cancelled(&self) -> bool {
         *self.cancel_tx.borrow()
+    }
+
+    pub fn same_session(&self, other: &Self) -> bool {
+        self.cancel_tx.same_channel(&other.cancel_tx)
+    }
+
+    async fn wait_cancelled(&self) {
+        let mut cancel_rx = self.cancel_tx.subscribe();
+        while !*cancel_rx.borrow() {
+            if cancel_rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
     }
 
     async fn wait_gate(&self) -> Result<()> {
@@ -462,6 +531,8 @@ pub struct SendStats {
     pub elapsed: Duration,
 }
 
+pub type ReceiveControlFn = Arc<dyn Fn(Option<TransferControl>) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct ReceiveOptions {
     pub bind: String,
@@ -473,6 +544,7 @@ pub struct ReceiveOptions {
     pub trust_store: Option<TrustStore>,
     pub approve: Option<ApprovalFn>,
     pub events: Option<mpsc::UnboundedSender<EngineEvent>>,
+    pub on_control: Option<ReceiveControlFn>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -512,6 +584,7 @@ struct ActiveSession {
     files: HashMap<u32, Arc<Mutex<FileRecvState>>>,
     progress: Option<Arc<Mutex<ProgressTracker>>>,
     events: Option<mpsc::UnboundedSender<EngineEvent>>,
+    control: Option<TransferControl>,
     last_activity: std::sync::Mutex<Instant>,
 }
 
@@ -570,10 +643,58 @@ async fn wait_control_done<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
     sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Consume the immediate first tick so we don't send an empty 0-byte frame right away.
     sync_tick.tick().await;
+    let mut pause_rx = session.control.as_ref().map(|c| c.pause_tx.subscribe());
+    let cancel_err = || std::io::Error::new(std::io::ErrorKind::Interrupted, "transfer cancelled");
     loop {
+        let cancel_fut = async {
+            match &session.control {
+                Some(ctrl) => ctrl.wait_cancelled().await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let pause_changed_fut = async {
+            match &mut pause_rx {
+                Some(rx) => {
+                    if rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
         if send_progress && session.progress.is_some() {
             tokio::select! {
-                res = read_frame(stream) => return res,
+                _ = cancel_fut => return Err(cancel_err()),
+                _ = pause_changed_fut => {
+                    if let Some(ref tracker) = session.progress {
+                        let sync = tracker.lock().await.snapshot_sync();
+                        let _ = write_frame(stream, &Frame::Progress(sync)).await;
+                    }
+                }
+                res = read_frame(stream) => {
+                    match res {
+                        Ok(Frame::Progress(sync)) => {
+                            session.touch();
+                            let changed = if let (Some(tx), Some(tracker)) =
+                                (&session.events, &session.progress)
+                            {
+                                let mut t = tracker.lock().await;
+                                let c = t.set_remote_paused(sync.paused);
+                                if c {
+                                    t.maybe_emit(tx, true);
+                                }
+                                c
+                            } else {
+                                true
+                            };
+                            if changed && let Some(ctrl) = &session.control {
+                                ctrl.set_remote_paused(sync.paused);
+                            }
+                            continue;
+                        }
+                        other => return other,
+                    }
+                }
                 _ = sync_tick.tick() => {
                     if session.idle_elapsed() >= SESSION_IDLE_TIMEOUT {
                         return Err(std::io::Error::new(
@@ -588,18 +709,89 @@ async fn wait_control_done<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
                 }
             }
         } else {
-            match tokio::time::timeout(CONTROL_POLL_INTERVAL, read_frame(stream)).await {
-                Ok(res) => return res,
-                Err(_) if session.idle_elapsed() < SESSION_IDLE_TIMEOUT => continue,
-                Err(_) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "timed out waiting for transfer activity",
-                    ));
+            tokio::select! {
+                _ = cancel_fut => return Err(cancel_err()),
+                _ = pause_changed_fut => {
+                    let paused = pause_rx.as_ref().is_some_and(|r| *r.borrow());
+                    let _ = write_frame(stream, &Frame::Progress(ProgressSync {
+                        done_bytes: 0,
+                        bytes_per_sec: 0,
+                        eta_secs: None,
+                        paused,
+                    })).await;
+                }
+                res = tokio::time::timeout(CONTROL_POLL_INTERVAL, read_frame(stream)) => {
+                    match res {
+                        Ok(Ok(Frame::Progress(sync))) => {
+                            session.touch();
+                            let changed = if let (Some(tx), Some(tracker)) =
+                                (&session.events, &session.progress)
+                            {
+                                let mut t = tracker.lock().await;
+                                let c = t.set_remote_paused(sync.paused);
+                                if c {
+                                    t.maybe_emit(tx, true);
+                                }
+                                c
+                            } else {
+                                true
+                            };
+                            if changed && let Some(ctrl) = &session.control {
+                                ctrl.set_remote_paused(sync.paused);
+                            }
+                            continue;
+                        }
+                        Ok(r) => return r,
+                        Err(_) if session.idle_elapsed() < SESSION_IDLE_TIMEOUT => continue,
+                        Err(_) => {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "timed out waiting for transfer activity",
+                            ));
+                        }
+                    }
                 }
             }
         }
     }
+}
+
+/// Awaits worker tasks, aborting all of them immediately if `control.cancel()` fires so
+/// underlying TLS/TCP streams and file handles are closed right away.
+async fn await_workers_with_cancel(
+    handles: Vec<tokio::task::JoinHandle<Result<u64>>>,
+    control: Option<&TransferControl>,
+    label: &str,
+) -> Result<u64> {
+    let mut abort_handles: Vec<tokio::task::AbortHandle> =
+        handles.iter().map(|h| h.abort_handle()).collect();
+    let collect = async {
+        let mut total = 0u64;
+        for h in handles {
+            total += h.await.with_context(|| format!("{label} panicked"))??;
+        }
+        Ok::<u64, anyhow::Error>(total)
+    };
+    let res = match control {
+        Some(ctrl) => {
+            tokio::select! {
+                _ = ctrl.wait_cancelled() => {
+                    for ah in abort_handles.drain(..) {
+                        ah.abort();
+                    }
+                    bail!("transfer cancelled");
+                }
+                r = collect => r,
+            }
+        }
+        None => collect.await,
+    };
+    if res.is_err() {
+        for ah in abort_handles {
+            ah.abort();
+        }
+    }
+    res
 }
 
 async fn atomic_replace_async(tmp: PathBuf, dest: PathBuf) -> Result<()> {
@@ -697,8 +889,26 @@ fn mtime_from_meta(meta: &std::fs::Metadata) -> i64 {
 }
 
 /// Iteratively collect files from explicit file or directory paths, preserving relative names.
+fn normalize_fs_key(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) {
+        s.to_ascii_lowercase()
+    } else {
+        s
+    }
+}
+
 /// Symlinks are skipped to avoid escaping the selected root.
 pub fn collect_files(inputs: &[PathBuf]) -> Result<Vec<(FileMeta, PathBuf)>> {
+    collect_files_filtered(inputs, &HashSet::new())
+}
+
+/// Collects files under `inputs`, skipping any file whose normalized path is in `excluded`
+/// while preserving full nested relative paths for included files inside folders.
+pub fn collect_files_filtered(
+    inputs: &[PathBuf],
+    excluded: &HashSet<String>,
+) -> Result<Vec<(FileMeta, PathBuf)>> {
     let mut out = Vec::new();
     let mut next_id = 1u32;
 
@@ -710,6 +920,9 @@ pub fn collect_files(inputs: &[PathBuf]) -> Result<Vec<(FileMeta, PathBuf)>> {
             continue;
         }
         if meta.is_file() {
+            if excluded.contains(&normalize_fs_key(input)) {
+                continue;
+            }
             let name = input
                 .file_name()
                 .with_context(|| format!("missing filename for {}", input.display()))?
@@ -750,6 +963,9 @@ pub fn collect_files(inputs: &[PathBuf]) -> Result<Vec<(FileMeta, PathBuf)>> {
                     if em.is_dir() {
                         stack.push((p, rel));
                     } else if em.is_file() {
+                        if excluded.contains(&normalize_fs_key(&p)) {
+                            continue;
+                        }
                         sanitize_rel_path(&rel)?;
                         out.push((
                             FileMeta {
@@ -818,9 +1034,15 @@ pub async fn send_files(id: &DeviceIdentity, opts: SendOptions) -> Result<SendSt
     let started = std::time::Instant::now();
     let chunk_size = opts.chunk_size.clamp(1024, MAX_CHUNK_SIZE);
     let paths_for_scan = opts.paths.clone();
-    let items = tokio::task::spawn_blocking(move || collect_files(&paths_for_scan))
-        .await
-        .context("collect_files task failed")??;
+    let excluded = opts
+        .control
+        .as_ref()
+        .map(|c| c.excluded_snapshot())
+        .unwrap_or_default();
+    let items =
+        tokio::task::spawn_blocking(move || collect_files_filtered(&paths_for_scan, &excluded))
+            .await
+            .context("collect_files task failed")??;
     if items.is_empty() {
         bail!("no files found to send");
     }
@@ -956,22 +1178,73 @@ pub async fn send_files(id: &DeviceIdentity, opts: SendOptions) -> Result<SendSt
         t.maybe_emit(tx, true);
         Arc::new(Mutex::new(t))
     });
-    let (mut ctrl_r, mut ctrl_w) = tokio::io::split(ctrl);
+    let (mut ctrl_r, ctrl_w) = tokio::io::split(ctrl);
+    let ctrl_w = Arc::new(Mutex::new(ctrl_w));
     let ctrl_tracker = tracker.clone();
     let ctrl_events = opts.events.clone();
+    let ctrl_control = opts.control.clone();
     let ctrl_reader = tokio::spawn(async move {
         loop {
             match read_frame(&mut ctrl_r).await {
                 Ok(Frame::Progress(sync)) => {
-                    if let (Some(tx), Some(tr)) = (&ctrl_events, &ctrl_tracker) {
+                    if ctrl_control.as_ref().is_some_and(|c| c.is_cancelled()) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "transfer cancelled",
+                        ));
+                    }
+                    let paused = sync.paused;
+                    let force = if let (Some(tx), Some(tr)) = (&ctrl_events, &ctrl_tracker) {
                         let mut t = tr.lock().await;
-                        t.apply_remote_progress(sync);
-                        t.maybe_emit(tx, false);
+                        let f = t.apply_remote_progress(sync);
+                        t.maybe_emit(tx, f);
+                        f
+                    } else {
+                        false
+                    };
+                    if force && let Some(ctrl) = &ctrl_control {
+                        ctrl.set_remote_paused(paused);
                     }
                 }
                 other => return other,
             }
         }
+    });
+    let ctrl_abort = ctrl_reader.abort_handle();
+    struct AbortGuard(tokio::task::AbortHandle);
+    impl Drop for AbortGuard {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _ctrl_guard = AbortGuard(ctrl_abort);
+    let _pause_guard = opts.control.as_ref().map(|ctrl| {
+        let mut pause_rx = ctrl.pause_tx.subscribe();
+        let ctrl_w = ctrl_w.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                if pause_rx.changed().await.is_err() {
+                    break;
+                }
+                let paused = *pause_rx.borrow();
+                let mut w = ctrl_w.lock().await;
+                if write_frame(
+                    &mut *w,
+                    &Frame::Progress(ProgressSync {
+                        done_bytes: 0,
+                        bytes_per_sec: 0,
+                        eta_secs: None,
+                        paused,
+                    }),
+                )
+                .await
+                .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        AbortGuard(handle.abort_handle())
     });
     if !bundle_items.is_empty() {
         let bundle_groups = pack_bundle_groups(bundle_items);
@@ -1026,6 +1299,9 @@ pub async fn send_files(id: &DeviceIdentity, opts: SendOptions) -> Result<SendSt
                     if let Some(lim) = &limiter {
                         lim.acquire(frame.data.len() as u64).await;
                     }
+                    if let Some(ctrl) = &control {
+                        ctrl.wait_gate().await?;
+                    }
                     bytes_sent += frame.data.len() as u64;
                     write_frame(&mut ws, &Frame::Bundle(frame)).await?;
                     let prev = b_remaining.fetch_sub(group_count, std::sync::atomic::Ordering::AcqRel);
@@ -1052,9 +1328,8 @@ pub async fn send_files(id: &DeviceIdentity, opts: SendOptions) -> Result<SendSt
                 }
             }));
         }
-        for h in b_handles {
-            stats.bytes_sent += h.await.context("bundle worker panicked")??;
-        }
+        stats.bytes_sent +=
+            await_workers_with_cancel(b_handles, opts.control.as_ref(), "bundle worker").await?;
     }
 
     if !queue.is_empty() {
@@ -1241,6 +1516,9 @@ pub async fn send_files(id: &DeviceIdentity, opts: SendOptions) -> Result<SendSt
                         if let Some(lim) = &limiter {
                             lim.acquire(data.len() as u64).await;
                         }
+                        if let Some(ctrl) = &control {
+                            ctrl.wait_gate().await?;
+                        }
                         bytes_sent += data.len() as u64;
                         let cf = ChunkFrame {
                             file_id,
@@ -1310,9 +1588,8 @@ pub async fn send_files(id: &DeviceIdentity, opts: SendOptions) -> Result<SendSt
                 }
             }));
         }
-        for h in handles {
-            stats.bytes_sent += h.await.context("worker panicked")??;
-        }
+        stats.bytes_sent +=
+            await_workers_with_cancel(handles, opts.control.as_ref(), "worker").await?;
         let cancelled_ids = notified_cancelled.lock().await;
         cancelled_count = cancelled_ids.len();
         cancelled_raw_bytes = cancelled_ids
@@ -1322,14 +1599,18 @@ pub async fn send_files(id: &DeviceIdentity, opts: SendOptions) -> Result<SendSt
             .sum();
     }
 
-    write_frame(
-        &mut ctrl_w,
-        &Frame::Done(Done {
-            ok: true,
-            message: None,
-        }),
-    )
-    .await?;
+    drop(_pause_guard);
+    {
+        let mut w = ctrl_w.lock().await;
+        write_frame(
+            &mut *w,
+            &Frame::Done(Done {
+                ok: true,
+                message: None,
+            }),
+        )
+        .await?;
+    }
     match ctrl_reader.await.context("control reader panicked")?? {
         Frame::Done(d) if d.ok => {
             stats.elapsed = started.elapsed();
@@ -1789,12 +2070,26 @@ async fn handle_control(
                     false,
                 ));
             }
+            let recv_ctrl = opts.on_control.as_ref().map(|_| TransferControl::default());
+            if let (Some(cb), Some(ctrl)) = (&opts.on_control, &recv_ctrl) {
+                cb(Some(ctrl.clone()));
+            }
+            struct ControlGuard(Option<ReceiveControlFn>);
+            impl Drop for ControlGuard {
+                fn drop(&mut self) {
+                    if let Some(cb) = self.0.take() {
+                        cb(None);
+                    }
+                }
+            }
+            let _control_guard = ControlGuard(opts.on_control.clone());
             let progress = opts.events.as_ref().map(|tx| {
+                let pause_rx = recv_ctrl.as_ref().map(|c| c.pause_tx.subscribe());
                 let mut t = ProgressTracker::new(
                     TransferDirection::Receive,
                     peer_name.clone(),
                     recv_tracker_entries,
-                    None,
+                    pause_rx,
                 );
                 t.maybe_emit(tx, true);
                 Arc::new(Mutex::new(t))
@@ -1813,6 +2108,7 @@ async fn handle_control(
                 files: file_states,
                 progress,
                 events: opts.events.clone(),
+                control: recv_ctrl.clone(),
                 last_activity: std::sync::Mutex::new(Instant::now()),
             });
             sessions.lock().await.insert(token.clone(), session.clone());
@@ -1887,7 +2183,9 @@ async fn handle_control(
 
             sessions.lock().await.remove(&token);
             drop(reserved_guard);
+            let was_cancelled = recv_ctrl.as_ref().is_some_and(|c| c.is_cancelled());
             if let Err(ref e) = res
+                && !was_cancelled
                 && let Some(tx) = &opts.events
             {
                 let _ = tx.send(EngineEvent::Error {
@@ -1905,13 +2203,25 @@ async fn handle_worker(
     session: Arc<ActiveSession>,
 ) -> Result<()> {
     loop {
-        let frame = match read_frame_with_timeout(&mut stream, SESSION_IDLE_TIMEOUT).await {
-            Ok(f) => {
-                session.touch();
-                f
+        if let Some(ctrl) = &session.control {
+            ctrl.wait_gate().await?;
+        }
+        let cancel_fut = async {
+            match &session.control {
+                Some(ctrl) => ctrl.wait_cancelled().await,
+                None => std::future::pending::<()>().await,
             }
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
-            Err(e) => return Err(e.into()),
+        };
+        let frame = tokio::select! {
+            _ = cancel_fut => bail!("transfer cancelled"),
+            res = read_frame_with_timeout(&mut stream, SESSION_IDLE_TIMEOUT) => match res {
+                Ok(f) => {
+                    session.touch();
+                    f
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+                Err(e) => return Err(e.into()),
+            },
         };
         if matches!(frame, Frame::Done(_)) {
             for file_arc in session.files.values() {
@@ -2683,6 +2993,7 @@ mod tests {
                 trust_store: None,
                 approve: None,
                 events: Some(srv_evt_tx),
+                on_control: None,
             },
             listener,
         ));
@@ -2790,6 +3101,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn collect_files_filtered_preserves_nested_paths() {
+        let base = std::env::temp_dir().join(format!("rlsend-filter-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("album");
+        let sub = root.join("day1");
+        std::fs::create_dir_all(&sub).unwrap();
+        let keep = sub.join("keep.jpg");
+        let skip = sub.join("skip.jpg");
+        std::fs::write(&keep, b"k").unwrap();
+        std::fs::write(&skip, b"s").unwrap();
+
+        let ctrl = TransferControl::default();
+        ctrl.exclude_paths([skip]);
+        let items = collect_files_filtered(&[root], &ctrl.excluded_snapshot()).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].0.rel_path, "album/day1/keep.jpg");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[tokio::test]
     async fn rate_limiter_and_cancel_work() {
         let lim = RateLimiter::new(200_000);
@@ -2801,6 +3132,9 @@ mod tests {
         let ctrl = TransferControl::default();
         ctrl.cancel();
         assert!(ctrl.wait_gate().await.is_err());
+        tokio::time::timeout(Duration::from_millis(200), ctrl.wait_cancelled())
+            .await
+            .expect("wait_cancelled must resolve immediately after cancel");
     }
 
     #[tokio::test]
@@ -2837,6 +3171,7 @@ mod tests {
                 trust_store: None,
                 approve: None,
                 events: None,
+                on_control: None,
             },
             listener,
         ));
@@ -2918,6 +3253,7 @@ mod tests {
                 trust_store: None,
                 approve: None,
                 events: None,
+                on_control: None,
             },
             listener,
         ));
@@ -3126,6 +3462,7 @@ mod tests {
                 trust_store: None,
                 approve: None,
                 events: None,
+                on_control: None,
             },
             listener,
         ));
@@ -3197,16 +3534,18 @@ mod tests {
         assert!((1900..=2100).contains(&bps), "expected ~2000 B/s, got {bps}");
 
         let (tx, mut rx) = mpsc::unbounded_channel();
-        tracker.apply_remote_progress(ProgressSync {
+        assert!(!tracker.apply_remote_progress(ProgressSync {
             done_bytes: 1_500,
             bytes_per_sec: 1_234,
             eta_secs: Some(7),
-        });
+            paused: false,
+        }));
         tracker.maybe_emit(&tx, true);
         let Some(EngineEvent::Progress {
             done_bytes,
             bytes_per_sec,
             eta_secs,
+            paused,
             ..
         }) = rx.try_recv().ok()
         else {
@@ -3215,6 +3554,27 @@ mod tests {
         assert_eq!(done_bytes, 1_500);
         assert_eq!(bytes_per_sec, 1_234);
         assert_eq!(eta_secs, Some(7));
+        assert!(!paused);
+
+        assert!(tracker.apply_remote_progress(ProgressSync {
+            done_bytes: 1_500,
+            bytes_per_sec: 1_234,
+            eta_secs: Some(7),
+            paused: true,
+        }));
+        tracker.maybe_emit(&tx, true);
+        let Some(EngineEvent::Progress {
+            bytes_per_sec,
+            eta_secs,
+            paused,
+            ..
+        }) = rx.try_recv().ok()
+        else {
+            panic!("expected paused Progress event");
+        };
+        assert_eq!(bytes_per_sec, 0);
+        assert_eq!(eta_secs, None);
+        assert!(paused);
     }
 
     #[test]
@@ -3277,6 +3637,7 @@ mod tests {
                 trust_store: None,
                 approve: None,
                 events: None,
+                on_control: None,
             },
             listener,
         ));
@@ -3434,6 +3795,7 @@ mod tests {
                 trust_store: None,
                 approve: None,
                 events: None,
+                on_control: None,
             },
             listener,
         ));

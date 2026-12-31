@@ -105,6 +105,7 @@ pub struct EngineSnapshot {
     pub peers: Vec<PeerView>,
     pub trusted_peers: Vec<TrustedPeerView>,
     pub incoming_offers: Vec<IncomingOfferView>,
+    /// Legacy single-slot progress (`send_progress` preferred over `recv_progress`).
     pub progress: Option<ProgressView>,
     pub texts: Vec<TextMessageView>,
     pub last_status: Option<String>,
@@ -115,11 +116,14 @@ struct SharedState {
     settings: SettingsView,
     incoming: Vec<IncomingOfferView>,
     pending: HashMap<String, oneshot::Sender<IncomingDecision>>,
-    progress: Option<ProgressView>,
+    send_progress: Option<ProgressView>,
+    recv_progress: Option<ProgressView>,
     texts: Vec<TextMessageView>,
     last_status: Option<String>,
     last_error: Option<String>,
-    active_control: Option<TransferControl>,
+    send_control: Option<TransferControl>,
+    recv_control: Option<TransferControl>,
+    next_excludes: Vec<PathBuf>,
 }
 
 struct Engine {
@@ -314,7 +318,10 @@ fn build_snapshot(engine: &Engine) -> EngineSnapshot {
         peers,
         trusted_peers,
         incoming_offers: st.incoming.clone(),
-        progress: st.progress.clone(),
+        progress: st
+            .send_progress
+            .clone()
+            .or_else(|| st.recv_progress.clone()),
         texts: st.texts.clone(),
         last_status: st.last_status.clone(),
         last_error: st.last_error.clone(),
@@ -345,11 +352,14 @@ pub fn init_engine(
         settings: initial_settings.clone(),
         incoming: Vec::new(),
         pending: HashMap::new(),
-        progress: None,
+        send_progress: None,
+        recv_progress: None,
         texts: Vec::new(),
         last_status: Some(format!("Listening on port {port}")),
         last_error: None,
-        active_control: None,
+        send_control: None,
+        recv_control: None,
+        next_excludes: Vec::new(),
     }));
     let next_offer = Arc::new(AtomicU64::new(1));
 
@@ -368,10 +378,17 @@ pub fn init_engine(
                     total_files,
                     bytes_per_sec,
                     eta_secs,
+                    paused,
                     files,
                 } => {
-                    let paused = st.progress.as_ref().map(|p| p.paused).unwrap_or(false);
-                    st.progress = Some(ProgressView {
+                    if matches!(direction, TransferDirection::Send) && st.send_control.is_none() {
+                        continue;
+                    }
+                    let slot = match direction {
+                        TransferDirection::Send => &mut st.send_progress,
+                        TransferDirection::Receive => &mut st.recv_progress,
+                    };
+                    *slot = Some(ProgressView {
                         direction: match direction {
                             TransferDirection::Send => "send".into(),
                             TransferDirection::Receive => "receive".into(),
@@ -381,8 +398,8 @@ pub fn init_engine(
                         total_bytes,
                         done_files: done_files as u32,
                         total_files: total_files as u32,
-                        bytes_per_sec,
-                        eta_secs,
+                        bytes_per_sec: if paused { 0 } else { bytes_per_sec },
+                        eta_secs: if paused { None } else { eta_secs },
                         paused,
                         files: files
                             .into_iter()
@@ -421,13 +438,21 @@ pub fn init_engine(
                         TransferDirection::Send => "Sent",
                         TransferDirection::Receive => "Received",
                     };
-                    st.progress = None;
-                    st.active_control = None;
+                    match direction {
+                        TransferDirection::Send => {
+                            st.send_progress = None;
+                            st.send_control = None;
+                        }
+                        TransferDirection::Receive => {
+                            st.recv_progress = None;
+                            st.recv_control = None;
+                        }
+                    }
                     st.last_status = Some(format!("{verb} {files} file(s) ({bytes} B) — {peer_name}"));
                 }
                 EngineEvent::Error { message } => {
-                    st.progress = None;
-                    st.active_control = None;
+                    st.recv_progress = None;
+                    st.recv_control = None;
                     st.last_error = Some(message);
                 }
             }
@@ -457,6 +482,14 @@ pub fn init_engine(
     let srv_shared = shared.clone();
     let srv_evt = evt_tx.clone();
     let live_out_dir = Arc::new(std::sync::RwLock::new(PathBuf::from(&initial_settings.out_dir)));
+    let srv_ctrl_shared = shared.clone();
+    let on_control = Arc::new(move |ctrl: Option<TransferControl>| {
+        let mut st = srv_ctrl_shared.lock().unwrap();
+        match ctrl {
+            Some(c) => st.recv_control = Some(c),
+            None => st.recv_control = None,
+        }
+    });
     let srv_opts = ReceiveOptions {
         bind: format!("0.0.0.0:{port}"),
         device_name: initial_settings.device_name.clone(),
@@ -467,6 +500,7 @@ pub fn init_engine(
         trust_store: Some(srv_trust),
         approve: Some(approve),
         events: Some(srv_evt.clone()),
+        on_control: Some(on_control),
     };
     rt.spawn(async move {
         if let Err(e) = serve(srv_id, srv_opts).await {
@@ -594,11 +628,15 @@ pub fn send_paths(target: String, paths: Vec<String>, pin_fp: Option<String>) ->
     let (addr, pinned_fp) = resolve_target(&target, pin_fp)?;
     let (settings, control) = {
         let mut st = eng.shared.lock().unwrap();
-        if st.active_control.is_some() {
-            bail!("a transfer is already in progress");
+        if st.send_control.is_some() {
+            bail!("a send transfer is already in progress");
         }
         let ctrl = TransferControl::default();
-        st.active_control = Some(ctrl.clone());
+        let excludes = std::mem::take(&mut st.next_excludes);
+        if !excludes.is_empty() {
+            ctrl.exclude_paths(excludes);
+        }
+        st.send_control = Some(ctrl.clone());
         st.last_error = None;
         st.last_status = Some(format!("Sending {} item(s) to {addr}...", paths.len()));
         (st.settings.clone(), ctrl)
@@ -619,14 +657,22 @@ pub fn send_paths(target: String, paths: Vec<String>, pin_fp: Option<String>) ->
             conflict: parse_conflict(&settings.conflict),
             pinned_fp,
             max_bytes_per_sec: (settings.max_kbps > 0).then(|| settings.max_kbps * 1024),
-            control: Some(control),
+            control: Some(control.clone()),
             events: Some(evt_tx),
         };
         if let Err(e) = send_files(&id, opts).await {
             let mut st = shared_err.lock().unwrap();
-            st.progress = None;
-            st.active_control = None;
-            st.last_error = Some(format!("Send failed: {e:#}"));
+            if st
+                .send_control
+                .as_ref()
+                .is_some_and(|cur| cur.same_session(&control))
+            {
+                st.send_progress = None;
+                st.send_control = None;
+            }
+            if !control.is_cancelled() {
+                st.last_error = Some(format!("Send failed: {e:#}"));
+            }
         }
     });
     Ok(())
@@ -654,11 +700,29 @@ pub fn send_text_message(target: String, text: String, pin_fp: Option<String>) -
 pub fn set_paused(paused: bool) {
     if let Some(eng) = ENGINE.get() {
         let mut st = eng.shared.lock().unwrap();
-        if let Some(ctrl) = &st.active_control {
-            ctrl.set_paused(paused);
+        if st.send_progress.is_some() {
+            if let Some(ctrl) = &st.send_control {
+                ctrl.set_paused(paused);
+            }
+            if let Some(p) = &mut st.send_progress {
+                p.paused = paused;
+                if paused {
+                    p.bytes_per_sec = 0;
+                    p.eta_secs = None;
+                }
+            }
         }
-        if let Some(p) = &mut st.progress {
-            p.paused = paused;
+        if st.recv_progress.is_some() {
+            if let Some(ctrl) = &st.recv_control {
+                ctrl.set_paused(paused);
+            }
+            if let Some(p) = &mut st.recv_progress {
+                p.paused = paused;
+                if paused {
+                    p.bytes_per_sec = 0;
+                    p.eta_secs = None;
+                }
+            }
         }
     }
 }
@@ -666,18 +730,148 @@ pub fn set_paused(paused: bool) {
 pub fn cancel_transfer() {
     if let Some(eng) = ENGINE.get() {
         let mut st = eng.shared.lock().unwrap();
-        if let Some(ctrl) = st.active_control.take() {
-            ctrl.cancel();
+        if st.send_progress.is_some() || st.send_control.is_some() {
+            if let Some(ctrl) = st.send_control.take() {
+                ctrl.cancel();
+            }
+            st.send_progress = None;
         }
-        st.progress = None;
+        if st.recv_progress.is_some() || st.recv_control.is_some() {
+            if let Some(ctrl) = st.recv_control.take() {
+                ctrl.cancel();
+            }
+            st.recv_progress = None;
+        }
         st.last_status = Some("Transfer cancelled".into());
     }
+}
+
+pub(crate) fn set_direction_paused(is_send: bool, paused: bool) -> bool {
+    if let Some(eng) = ENGINE.get() {
+        let mut guard = eng.shared.lock().unwrap();
+        let st = &mut *guard;
+        let (ctrl, prog) = if is_send {
+            (&st.send_control, &mut st.send_progress)
+        } else {
+            (&st.recv_control, &mut st.recv_progress)
+        };
+        if let Some(c) = ctrl {
+            c.set_paused(paused);
+        }
+        if let Some(p) = prog {
+            p.paused = paused;
+            if paused {
+                p.bytes_per_sec = 0;
+                p.eta_secs = None;
+            }
+            return true;
+        }
+        return ctrl.is_some();
+    }
+    false
+}
+
+pub(crate) fn cancel_direction(is_send: bool) -> bool {
+    if let Some(eng) = ENGINE.get() {
+        let mut st = eng.shared.lock().unwrap();
+        let cancelled = if is_send {
+            st.send_progress = None;
+            if let Some(c) = st.send_control.take() {
+                c.cancel();
+                true
+            } else {
+                false
+            }
+        } else {
+            st.recv_progress = None;
+            if let Some(c) = st.recv_control.take() {
+                c.cancel();
+                true
+            } else {
+                false
+            }
+        };
+        if cancelled {
+            st.last_status = Some(if is_send {
+                "Send cancelled".into()
+            } else {
+                "Receive cancelled".into()
+            });
+        }
+        return cancelled;
+    }
+    false
+}
+
+fn json_escape(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn serialize_progress_json(p: &ProgressView) -> String {
+    let mut s = String::with_capacity(256 + p.files.len() * 80);
+    s.push_str("{\"direction\":");
+    json_escape(&p.direction, &mut s);
+    s.push_str(",\"peerName\":");
+    json_escape(&p.peer_name, &mut s);
+    s.push_str(&format!(
+        ",\"doneBytes\":{},\"totalBytes\":{},\"doneFiles\":{},\"totalFiles\":{},\"bytesPerSec\":{},\"etaSecs\":",
+        p.done_bytes, p.total_bytes, p.done_files, p.total_files, p.bytes_per_sec
+    ));
+    match p.eta_secs {
+        Some(v) => s.push_str(&v.to_string()),
+        None => s.push_str("null"),
+    }
+    s.push_str(&format!(",\"paused\":{},\"files\":[", p.paused));
+    for (i, f) in p.files.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str("{\"relPath\":");
+        json_escape(&f.rel_path, &mut s);
+        s.push_str(&format!(
+            ",\"doneBytes\":{},\"totalBytes\":{},\"completed\":{}}}",
+            f.done_bytes, f.total_bytes, f.completed
+        ));
+    }
+    s.push_str("]}");
+    s
+}
+
+pub(crate) fn get_direction_progress_json(is_send: bool) -> Option<String> {
+    let eng = ENGINE.get()?;
+    let st = eng.shared.lock().unwrap();
+    let prog = if is_send {
+        st.send_progress.as_ref()
+    } else {
+        st.recv_progress.as_ref()
+    }?;
+    Some(serialize_progress_json(prog))
+}
+
+pub(crate) fn set_next_excludes(paths: Vec<PathBuf>) -> bool {
+    if let Some(eng) = ENGINE.get() {
+        eng.shared.lock().unwrap().next_excludes = paths;
+        return true;
+    }
+    false
 }
 
 pub(crate) fn cancel_item_prefix(prefix: &str) -> bool {
     if let Some(eng) = ENGINE.get() {
         let st = eng.shared.lock().unwrap();
-        if let Some(ctrl) = &st.active_control {
+        if let Some(ctrl) = &st.send_control {
             ctrl.cancel_rel_prefix(prefix);
             return true;
         }
@@ -698,6 +892,33 @@ pub(crate) fn refresh_discovery() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_json_serializes_fields_and_escapes() {
+        let p = ProgressView {
+            direction: "receive".into(),
+            peer_name: "Bob \"PC\"\\1".into(),
+            done_bytes: 512,
+            total_bytes: 1024,
+            done_files: 1,
+            total_files: 2,
+            bytes_per_sec: 256,
+            eta_secs: Some(2),
+            paused: true,
+            files: vec![FileProgressView {
+                rel_path: "dir/file\n1.txt".into(),
+                done_bytes: 512,
+                total_bytes: 1024,
+                completed: false,
+            }],
+        };
+        let json = serialize_progress_json(&p);
+        assert!(json.contains("\"direction\":\"receive\""));
+        assert!(json.contains("\"peerName\":\"Bob \\\"PC\\\"\\\\1\""));
+        assert!(json.contains("\"relPath\":\"dir/file\\n1.txt\""));
+        assert!(json.contains("\"paused\":true"));
+        assert!(json.contains("\"etaSecs\":2"));
+    }
 
     #[test]
     fn settings_round_trip_and_defaults() {

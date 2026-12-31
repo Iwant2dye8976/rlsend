@@ -73,43 +73,87 @@ void main() {
     expect(formatEta(3840), '1h 04m left');
   });
 
-  testWidgets('StickyProgressBar shows overall metrics and send controls', (tester) async {
+  testWidgets('StickyProgressBar shows pause and cancel controls for send and receive', (tester) async {
     bool pausedToggled = false;
     bool cancelled = false;
-    final progress = api.ProgressView(
-      direction: 'send',
-      peerName: 'pixel',
-      doneBytes: BigInt.from(500),
-      totalBytes: BigInt.from(1000),
-      doneFiles: 1,
-      totalFiles: 2,
-      bytesPerSec: BigInt.from(250),
-      etaSecs: BigInt.from(2),
-      paused: false,
-      files: const [],
-    );
+    for (final dir in ['send', 'receive']) {
+      pausedToggled = false;
+      cancelled = false;
+      final progress = api.ProgressView(
+        direction: dir,
+        peerName: 'pixel',
+        doneBytes: BigInt.from(500),
+        totalBytes: BigInt.from(1000),
+        doneFiles: 1,
+        totalFiles: 2,
+        bytesPerSec: BigInt.from(250),
+        etaSecs: BigInt.from(2),
+        paused: false,
+        files: const [],
+      );
 
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: buildRlsendTheme(Brightness.dark),
-        home: Scaffold(
-          body: StickyProgressBar(
-            progress: progress,
-            onTap: () {},
-            onTogglePause: () => pausedToggled = true,
-            onCancel: () => cancelled = true,
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildRlsendTheme(Brightness.dark),
+          home: Scaffold(
+            body: StickyProgressBar(
+              progress: progress,
+              onTap: () {},
+              onTogglePause: () => pausedToggled = true,
+              onCancel: () => cancelled = true,
+            ),
           ),
         ),
-      ),
-    );
-    await tester.pumpAndSettle();
+      );
+      await tester.pumpAndSettle();
 
-    expect(find.text('Sending to pixel'), findsOneWidget);
-    expect(find.text('50%'), findsOneWidget);
-    await tester.tap(find.byTooltip('Pause transfer'));
-    await tester.tap(find.byTooltip('Cancel all'));
-    expect(pausedToggled, true);
-    expect(cancelled, true);
+      expect(
+        find.text(dir == 'send' ? 'Sending to pixel' : 'Receiving from pixel'),
+        findsOneWidget,
+      );
+      expect(find.text('50%'), findsOneWidget);
+      await tester.tap(find.byTooltip('Pause transfer'));
+      await tester.tap(find.byTooltip('Cancel all'));
+      expect(pausedToggled, true);
+      expect(cancelled, true);
+
+      final pausedProgress = api.ProgressView(
+        direction: dir,
+        peerName: 'pixel',
+        doneBytes: BigInt.from(500),
+        totalBytes: BigInt.from(1000),
+        doneFiles: 1,
+        totalFiles: 2,
+        bytesPerSec: BigInt.from(250),
+        etaSecs: BigInt.from(2),
+        paused: true,
+        files: const [],
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildRlsendTheme(Brightness.dark),
+          home: Scaffold(
+            body: StickyProgressBar(
+              progress: pausedProgress,
+              onTap: () {},
+              onTogglePause: () {},
+              onCancel: () {},
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.text(
+          dir == 'send'
+              ? 'Paused sending to pixel'
+              : 'Paused receiving from pixel',
+        ),
+        findsOneWidget,
+      );
+      expect(find.textContaining('0 B/s · Paused'), findsOneWidget);
+      expect(find.byTooltip('Resume transfer'), findsOneWidget);
+    }
   });
 
   testWidgets('TransferGroupRow supports per-item cancel and cancelled state', (tester) async {
@@ -305,5 +349,36 @@ void main() {
     expect(find.text('Sending'), findsOneWidget);
     await tester.tap(find.byTooltip('Dismiss'));
     expect(dismissed, true);
+  });
+
+  testWidgets('ReceiveCompleteDialog wires Open, Show in folder, and Close', (tester) async {
+    bool opened = false;
+    bool shownInFolder = false;
+    bool closed = false;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildRlsendTheme(Brightness.dark),
+        home: Scaffold(
+          body: ReceiveCompleteDialog(
+            message: 'Received 1 file(s) (1.0 KiB) — phone',
+            outDir: 'C:\\Downloads\\rlsend',
+            onOpen: () => opened = true,
+            onShowInFolder: () => shownInFolder = true,
+            onClose: () => closed = true,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Transfer complete'), findsOneWidget);
+    expect(find.byIcon(Icons.file_open_rounded), findsOneWidget);
+    expect(find.byIcon(Icons.folder_open_rounded), findsOneWidget);
+    await tester.tap(find.text('Open'));
+    await tester.tap(find.text('Show in folder'));
+    await tester.tap(find.text('Close'));
+    expect(opened, true);
+    expect(shownInFolder, true);
+    expect(closed, true);
   });
 }
