@@ -140,6 +140,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   final Set<String> _cancelledItemKeys = {};
   bool _hadActiveProgress = false;
   List<String> _lastReceiveFiles = const [];
+  int _lastRecvSeq = 0;
   bool _receiveDialogOpen = false;
   bool _refreshInFlight = false;
   bool _refreshingPeers = false;
@@ -167,6 +168,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String _conflict = 'rename';
   int _streams = 4;
   bool _compress = true;
+  bool _stripExif = false;
   bool _settingsLoaded = false;
 
   @override
@@ -390,9 +392,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (nextRecvProgress != null) {
       _lastReceiveFiles = nextRecvProgress.files.map((f) => f.relPath).toList();
     }
-    final receiveCompleted = statusChanged &&
-        !errorChanged &&
-        RegExp(r'^Received \d+ file\(s\)').hasMatch(snap.lastStatus!);
+    final recvSeq = getReceiveCompletedSeq();
+    final seqAdvanced = recvSeq > _lastRecvSeq;
+    final lastSavedPath = seqAdvanced ? getLastReceivedPath() : null;
+    if (seqAdvanced) {
+      _lastRecvSeq = recvSeq;
+    }
+    final receiveCompleted = seqAdvanced ||
+        (statusChanged &&
+            !errorChanged &&
+            RegExp(r'^Received \d+ file\(s\)').hasMatch(snap.lastStatus!));
     final completedReceiveFiles =
         receiveCompleted ? List<String>.of(_lastReceiveFiles) : const <String>[];
     if (receiveCompleted) {
@@ -445,9 +454,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     _syncAndroidTransferNotification(snap, justFinished: justFinished);
     if (receiveCompleted && !_receiveDialogOpen) {
       _showReceiveCompletedDialog(
-        message: humanizeStatusMessage(snap.lastStatus!),
+        message: humanizeStatusMessage(snap.lastStatus ?? 'Transfer complete'),
         outDir: snap.settings.outDir,
         relPaths: completedReceiveFiles,
+        savedPath: lastSavedPath,
       );
     }
   }
@@ -458,7 +468,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     return '$outDir$sep$cleanRel';
   }
 
-  String? _resolveFileToOpen(String outDir, List<String> relPaths) {
+  String? _resolveFileToOpen(
+    String outDir,
+    List<String> relPaths, {
+    String? savedPath,
+  }) {
+    if (savedPath != null &&
+        savedPath.isNotEmpty &&
+        File(savedPath).existsSync()) {
+      return savedPath;
+    }
     if (relPaths.isNotEmpty) {
       final candidate = _joinOutPath(outDir, relPaths.first);
       if (File(candidate).existsSync()) return candidate;
@@ -486,8 +505,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _openReceivedTarget(String outDir, List<String> relPaths) async {
-    final fileTarget = _resolveFileToOpen(outDir, relPaths);
+  Future<void> _openReceivedTarget(
+    String outDir,
+    List<String> relPaths, {
+    String? savedPath,
+  }) async {
+    final fileTarget =
+        _resolveFileToOpen(outDir, relPaths, savedPath: savedPath);
     final target = fileTarget ?? outDir;
     try {
       if (Platform.isAndroid) {
@@ -523,8 +547,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _showInFolder(String outDir, List<String> relPaths) async {
-    final singleFile = relPaths.length == 1 ? _joinOutPath(outDir, relPaths.first) : null;
+  Future<void> _showInFolder(
+    String outDir,
+    List<String> relPaths, {
+    String? savedPath,
+  }) async {
+    final singleFile = (savedPath != null && savedPath.isNotEmpty)
+        ? savedPath
+        : (relPaths.length == 1 ? _joinOutPath(outDir, relPaths.first) : null);
     try {
       if (Platform.isAndroid) {
         final ok = await _storageChannel.invokeMethod<bool>('openFolder', {'path': outDir}) ?? false;
@@ -555,6 +585,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     required String message,
     required String outDir,
     required List<String> relPaths,
+    String? savedPath,
   }) async {
     _receiveDialogOpen = true;
     try {
@@ -565,11 +596,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           outDir: outDir,
           onOpen: () {
             Navigator.pop(ctx);
-            _openReceivedTarget(outDir, relPaths);
+            _openReceivedTarget(outDir, relPaths, savedPath: savedPath);
           },
           onShowInFolder: () {
             Navigator.pop(ctx);
-            _showInFolder(outDir, relPaths);
+            _showInFolder(outDir, relPaths, savedPath: savedPath);
           },
           onClose: () => Navigator.pop(ctx),
         ),
@@ -1074,9 +1105,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 _ => SettingsTab(
                     streams: _streams,
                     compress: _compress,
+                    stripExif: _stripExif,
                     maxKbpsCtrl: _maxKbpsCtrl,
                     onStreamsChanged: (v) => setState(() => _streams = v),
                     onCompressChanged: (v) => setState(() => _compress = v),
+                    onStripExifChanged: (v) {
+                      setState(() => _stripExif = v);
+                      setStripExifEnabled(v);
+                    },
                     onSaveSettings: _saveSettings,
                   ),
               };

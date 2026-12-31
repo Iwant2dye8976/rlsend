@@ -7,17 +7,21 @@ class SettingsTab extends StatelessWidget {
     super.key,
     required this.streams,
     required this.compress,
+    this.stripExif = false,
     required this.maxKbpsCtrl,
     required this.onStreamsChanged,
     required this.onCompressChanged,
+    this.onStripExifChanged,
     required this.onSaveSettings,
   });
 
   final int streams;
   final bool compress;
+  final bool stripExif;
   final TextEditingController maxKbpsCtrl;
   final ValueChanged<int> onStreamsChanged;
   final ValueChanged<bool> onCompressChanged;
+  final ValueChanged<bool>? onStripExifChanged;
   final VoidCallback onSaveSettings;
 
   @override
@@ -78,6 +82,16 @@ class SettingsTab extends StatelessWidget {
                 value: compress,
                 onChanged: onCompressChanged,
               ),
+              if (onStripExifChanged != null)
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Remove EXIF & metadata'),
+                  subtitle: const Text(
+                    'Strips GPS & camera metadata from JPEG, PNG, WebP, MP4, MOV before sending',
+                  ),
+                  value: stripExif,
+                  onChanged: onStripExifChanged,
+                ),
               const SizedBox(height: 12),
               TextField(
                 controller: maxKbpsCtrl,

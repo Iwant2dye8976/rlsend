@@ -124,6 +124,9 @@ struct SharedState {
     send_control: Option<TransferControl>,
     recv_control: Option<TransferControl>,
     next_excludes: Vec<PathBuf>,
+    strip_exif: bool,
+    recv_completed_seq: u64,
+    last_received_path: Option<String>,
 }
 
 struct Engine {
@@ -360,6 +363,9 @@ pub fn init_engine(
         send_control: None,
         recv_control: None,
         next_excludes: Vec::new(),
+        strip_exif: false,
+        recv_completed_seq: 0,
+        last_received_path: None,
     }));
     let next_offer = Arc::new(AtomicU64::new(1));
 
@@ -433,6 +439,7 @@ pub fn init_engine(
                     peer_name,
                     files,
                     bytes,
+                    final_paths,
                 } => {
                     let verb = match direction {
                         TransferDirection::Send => "Sent",
@@ -446,6 +453,10 @@ pub fn init_engine(
                         TransferDirection::Receive => {
                             st.recv_progress = None;
                             st.recv_control = None;
+                            st.recv_completed_seq = st.recv_completed_seq.wrapping_add(1);
+                            st.last_received_path = final_paths
+                                .first()
+                                .map(|p| p.to_string_lossy().into_owned());
                         }
                     }
                     st.last_status = Some(format!("{verb} {files} file(s) ({bytes} B) — {peer_name}"));
@@ -636,6 +647,7 @@ pub fn send_paths(target: String, paths: Vec<String>, pin_fp: Option<String>) ->
         if !excludes.is_empty() {
             ctrl.exclude_paths(excludes);
         }
+        ctrl.set_strip_exif(st.strip_exif);
         st.send_control = Some(ctrl.clone());
         st.last_error = None;
         st.last_status = Some(format!("Sending {} item(s) to {addr}...", paths.len()));
@@ -866,6 +878,38 @@ pub(crate) fn set_next_excludes(paths: Vec<PathBuf>) -> bool {
         return true;
     }
     false
+}
+
+pub(crate) fn set_strip_exif(enabled: bool) -> bool {
+    if let Some(eng) = ENGINE.get() {
+        eng.shared.lock().unwrap().strip_exif = enabled;
+        return true;
+    }
+    false
+}
+
+pub(crate) fn get_strip_exif() -> bool {
+    ENGINE
+        .get()
+        .map(|eng| eng.shared.lock().unwrap().strip_exif)
+        .unwrap_or(false)
+}
+
+pub(crate) fn recv_completed_seq() -> u64 {
+    ENGINE
+        .get()
+        .map(|eng| eng.shared.lock().unwrap().recv_completed_seq)
+        .unwrap_or(0)
+}
+
+pub(crate) fn last_received_path() -> Option<String> {
+    ENGINE
+        .get()?
+        .shared
+        .lock()
+        .unwrap()
+        .last_received_path
+        .clone()
 }
 
 pub(crate) fn cancel_item_prefix(prefix: &str) -> bool {

@@ -66,6 +66,51 @@ pub extern "C" fn rlsend_set_next_excludes(ptr: *const c_char) -> i32 {
     if api::set_next_excludes(paths) { 1 } else { 0 }
 }
 
+/// Enables or disables stripping EXIF/metadata from supported image/video files before sending.
+#[unsafe(no_mangle)]
+pub extern "C" fn rlsend_set_strip_exif(enabled: i32) -> i32 {
+    if api::set_strip_exif(enabled != 0) { 1 } else { 0 }
+}
+
+/// Returns 1 if EXIF/metadata stripping is enabled, 0 otherwise.
+#[unsafe(no_mangle)]
+pub extern "C" fn rlsend_get_strip_exif() -> i32 {
+    if api::get_strip_exif() { 1 } else { 0 }
+}
+
+/// Monotonic counter incremented every time a receive transfer completes (even identical files).
+#[unsafe(no_mangle)]
+pub extern "C" fn rlsend_recv_completed_seq() -> u64 {
+    api::recv_completed_seq()
+}
+
+/// Returns the exact path of the first file saved in the most recent completed receive
+/// (including any rename suffix). Caller must free with `rlsend_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rlsend_last_received_path(out_len: *mut usize) -> *mut u8 {
+    let Some(path) = api::last_received_path() else {
+        if !out_len.is_null() {
+            unsafe { *out_len = 0 };
+        }
+        return std::ptr::null_mut();
+    };
+    let bytes = path.as_bytes();
+    let ptr = rlsend_alloc(bytes.len());
+    if ptr.is_null() {
+        if !out_len.is_null() {
+            unsafe { *out_len = 0 };
+        }
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        if !out_len.is_null() {
+            *out_len = bytes.len();
+        }
+    }
+    ptr
+}
+
 /// Immediately triggers an active LAN discovery probe across all interfaces.
 /// Returns 1 if discovery is active, 0 otherwise.
 #[unsafe(no_mangle)]

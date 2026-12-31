@@ -95,6 +95,7 @@ pub enum EngineEvent {
         peer_name: String,
         files: usize,
         bytes: u64,
+        final_paths: Vec<PathBuf>,
     },
     Error {
         message: String,
@@ -358,6 +359,7 @@ pub struct TransferControl {
     cancelled_files: Arc<std::sync::Mutex<HashSet<u32>>>,
     cancelled_prefixes: Arc<std::sync::Mutex<Vec<String>>>,
     excluded_paths: Arc<std::sync::Mutex<HashSet<String>>>,
+    strip_exif: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Default for TransferControl {
@@ -371,6 +373,7 @@ impl Default for TransferControl {
             cancelled_files: Arc::new(std::sync::Mutex::new(HashSet::new())),
             cancelled_prefixes: Arc::new(std::sync::Mutex::new(Vec::new())),
             excluded_paths: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            strip_exif: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 }
@@ -415,6 +418,16 @@ impl TransferControl {
 
     fn excluded_snapshot(&self) -> HashSet<String> {
         self.excluded_paths.lock().unwrap().clone()
+    }
+
+    /// Enables stripping EXIF/metadata from supported image and video files before sending.
+    pub fn set_strip_exif(&self, enabled: bool) {
+        self.strip_exif
+            .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn should_strip_exif(&self) -> bool {
+        self.strip_exif.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Cancel a standalone file or an entire folder prefix (relative path using `/` or `\`).
@@ -580,6 +593,7 @@ struct ActiveSession {
     policy: ConflictPolicy,
     bundle_files_expected: u64,
     bundle_files_done: std::sync::atomic::AtomicU64,
+    first_bundle_path: std::sync::Mutex<Option<PathBuf>>,
     bundle_dirs: std::sync::Mutex<(HashSet<PathBuf>, HashSet<PathBuf>)>,
     files: HashMap<u32, Arc<Mutex<FileRecvState>>>,
     progress: Option<Arc<Mutex<ProgressTracker>>>,
@@ -1039,13 +1053,56 @@ pub async fn send_files(id: &DeviceIdentity, opts: SendOptions) -> Result<SendSt
         .as_ref()
         .map(|c| c.excluded_snapshot())
         .unwrap_or_default();
-    let items =
+    let strip_exif = opts
+        .control
+        .as_ref()
+        .is_some_and(|c| c.should_strip_exif());
+    let mut items =
         tokio::task::spawn_blocking(move || collect_files_filtered(&paths_for_scan, &excluded))
             .await
             .context("collect_files task failed")??;
     if items.is_empty() {
         bail!("no files found to send");
     }
+
+    struct StripTempGuard(Option<PathBuf>);
+    impl Drop for StripTempGuard {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.take() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+    let _strip_guard = if strip_exif {
+        let nonce = random_token_hex().unwrap_or_else(|_| std::process::id().to_string());
+        let tmp_dir = std::env::temp_dir().join(format!("rlsend_exif_{nonce}"));
+        let td = tmp_dir.clone();
+        let rewritten = tokio::task::spawn_blocking(move || -> Result<Vec<(FileMeta, PathBuf)>> {
+            for (meta, path) in &mut items {
+                if !crate::metadata::is_supported_media(path) {
+                    continue;
+                }
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("bin");
+                let dst = td.join(format!("{}.{}", meta.id, ext));
+                if crate::metadata::strip_metadata_if_supported(path, &dst)? {
+                    if let Ok(m) = std::fs::metadata(&dst) {
+                        meta.size = m.len();
+                    }
+                    *path = dst;
+                }
+            }
+            Ok(items)
+        })
+        .await
+        .context("strip metadata task failed")??;
+        items = rewritten;
+        StripTempGuard(Some(tmp_dir))
+    } else {
+        StripTempGuard(None)
+    };
 
     let (mut ctrl, peer_fp) = connect_tls(&opts.addr, id, opts.pinned_fp).await?;
     eprintln!("connected to {} (sha256:{})", opts.addr, hex_encode(&peer_fp));
@@ -1620,6 +1677,7 @@ pub async fn send_files(id: &DeviceIdentity, opts: SendOptions) -> Result<SendSt
                     peer_name: opts.addr.clone(),
                     files: stats.files.saturating_sub(cancelled_count),
                     bytes: stats.bytes_raw.saturating_sub(cancelled_raw_bytes),
+                    final_paths: Vec::new(),
                 });
             }
             Ok(stats)
@@ -2104,6 +2162,7 @@ async fn handle_control(
                 policy,
                 bundle_files_expected: offer.bundle_files,
                 bundle_files_done: std::sync::atomic::AtomicU64::new(0),
+                first_bundle_path: std::sync::Mutex::new(None),
                 bundle_dirs: std::sync::Mutex::new((verified_dirs, fresh_dirs)),
                 files: file_states,
                 progress,
@@ -2131,6 +2190,7 @@ async fn handle_control(
                     let mut missing = 0usize;
                     let mut cancelled_count = 0usize;
                     let mut cancelled_bytes = 0u64;
+                    let mut final_paths = Vec::new();
                     for f in session.files.values() {
                         let st = f.lock().await;
                         if st.cancelled {
@@ -2138,7 +2198,14 @@ async fn handle_control(
                             cancelled_bytes = cancelled_bytes.saturating_add(st.size);
                         } else if !st.finalized {
                             missing += 1;
+                        } else {
+                            final_paths.push(st.final_path.clone());
                         }
+                    }
+                    if final_paths.is_empty()
+                        && let Some(bp) = session.first_bundle_path.lock().unwrap().clone()
+                    {
+                        final_paths.push(bp);
                     }
                     let bundle_done = session
                         .bundle_files_done
@@ -2153,6 +2220,7 @@ async fn handle_control(
                                 peer_name: peer_name.clone(),
                                 files: offer_count.saturating_sub(cancelled_count),
                                 bytes: offer_bytes.saturating_sub(cancelled_bytes),
+                                final_paths,
                             });
                         }
                         write_frame(
@@ -2433,6 +2501,10 @@ async fn handle_worker_bundle(
                 std::io::Write::write_all(&mut &f, data)?;
             }
             apply_mtime_file(&f, mtime);
+            let mut slot = sess.first_bundle_path.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(final_path);
+            }
             files_written += 1;
             bytes_written += data_len as u64;
         }

@@ -25,6 +25,22 @@ typedef _CancelDirDart = int Function(int isSend);
 typedef _SetNextExcludesNative = ffi.Int32 Function(ffi.Pointer<ffi.Uint8> ptr);
 typedef _SetNextExcludesDart = int Function(ffi.Pointer<ffi.Uint8> ptr);
 
+typedef _SetStripExifNative = ffi.Int32 Function(ffi.Int32 enabled);
+typedef _SetStripExifDart = int Function(int enabled);
+
+typedef _GetStripExifNative = ffi.Int32 Function();
+typedef _GetStripExifDart = int Function();
+
+typedef _RecvCompletedSeqNative = ffi.Uint64 Function();
+typedef _RecvCompletedSeqDart = int Function();
+
+typedef _LastReceivedPathNative = ffi.Pointer<ffi.Uint8> Function(
+  ffi.Pointer<ffi.Size> outLen,
+);
+typedef _LastReceivedPathDart = ffi.Pointer<ffi.Uint8> Function(
+  ffi.Pointer<ffi.Size> outLen,
+);
+
 typedef _ProgressJsonNative = ffi.Pointer<ffi.Uint8> Function(
   ffi.Int32 isSend,
   ffi.Pointer<ffi.Size> outLen,
@@ -44,6 +60,10 @@ class _NativeCancelBridge {
     this._cancelDir,
     this._progressJson,
     this._setNextExcludes,
+    this._setStripExif,
+    this._getStripExif,
+    this._recvCompletedSeq,
+    this._lastReceivedPath,
   );
 
   final _AllocDart _alloc;
@@ -54,6 +74,10 @@ class _NativeCancelBridge {
   final _CancelDirDart _cancelDir;
   final _ProgressJsonDart _progressJson;
   final _SetNextExcludesDart _setNextExcludes;
+  final _SetStripExifDart _setStripExif;
+  final _GetStripExifDart _getStripExif;
+  final _RecvCompletedSeqDart _recvCompletedSeq;
+  final _LastReceivedPathDart _lastReceivedPath;
 
   static _NativeCancelBridge? _cached;
   static bool _failed = false;
@@ -88,6 +112,22 @@ class _NativeCancelBridge {
           lib.lookupFunction<_SetNextExcludesNative, _SetNextExcludesDart>(
         'rlsend_set_next_excludes',
       );
+      final setStripExif =
+          lib.lookupFunction<_SetStripExifNative, _SetStripExifDart>(
+        'rlsend_set_strip_exif',
+      );
+      final getStripExif =
+          lib.lookupFunction<_GetStripExifNative, _GetStripExifDart>(
+        'rlsend_get_strip_exif',
+      );
+      final recvCompletedSeq =
+          lib.lookupFunction<_RecvCompletedSeqNative, _RecvCompletedSeqDart>(
+        'rlsend_recv_completed_seq',
+      );
+      final lastReceivedPath =
+          lib.lookupFunction<_LastReceivedPathNative, _LastReceivedPathDart>(
+        'rlsend_last_received_path',
+      );
       _cached = _NativeCancelBridge._(
         alloc,
         free,
@@ -97,6 +137,10 @@ class _NativeCancelBridge {
         cancelDir,
         progressJson,
         setNextExcludes,
+        setStripExif,
+        getStripExif,
+        recvCompletedSeq,
+        lastReceivedPath,
       );
       return _cached;
     } catch (_) {
@@ -140,6 +184,29 @@ class _NativeCancelBridge {
       return _setNextExcludes(ptr) == 1;
     } finally {
       _free(ptr, len);
+    }
+  }
+
+  bool setStripExif(bool enabled) => _setStripExif(enabled ? 1 : 0) == 1;
+
+  bool getStripExif() => _getStripExif() == 1;
+
+  int recvCompletedSeq() => _recvCompletedSeq();
+
+  String? lastReceivedPath() {
+    final lenPtr = _alloc(ffi.sizeOf<ffi.Size>()).cast<ffi.Size>();
+    if (lenPtr == ffi.nullptr) return null;
+    try {
+      final ptr = _lastReceivedPath(lenPtr);
+      if (ptr == ffi.nullptr) return null;
+      final len = lenPtr.value;
+      try {
+        return utf8.decode(ptr.asTypedList(len));
+      } finally {
+        _free(ptr, len);
+      }
+    } finally {
+      _free(lenPtr.cast<ffi.Uint8>(), ffi.sizeOf<ffi.Size>());
     }
   }
 
@@ -209,6 +276,34 @@ bool setNextSendExcludes(List<String> paths) {
   final bridge = _NativeCancelBridge.load();
   if (bridge == null) return false;
   return bridge.setNextExcludes(paths);
+}
+
+/// Enables or disables stripping EXIF/metadata from images and videos before sending.
+bool setStripExifEnabled(bool enabled) {
+  final bridge = _NativeCancelBridge.load();
+  if (bridge == null) return false;
+  return bridge.setStripExif(enabled);
+}
+
+/// Returns whether EXIF/metadata stripping is enabled in the engine.
+bool getStripExifEnabled() {
+  final bridge = _NativeCancelBridge.load();
+  if (bridge == null) return false;
+  return bridge.getStripExif();
+}
+
+/// Monotonic counter incremented every time a receive transfer completes (even identical files).
+int getReceiveCompletedSeq() {
+  final bridge = _NativeCancelBridge.load();
+  if (bridge == null) return 0;
+  return bridge.recvCompletedSeq();
+}
+
+/// Returns the exact path of the first file saved by the most recent completed receive.
+String? getLastReceivedPath() {
+  final bridge = _NativeCancelBridge.load();
+  if (bridge == null) return null;
+  return bridge.lastReceivedPath();
 }
 
 /// Reads the live progress snapshot for a specific direction (`send` or `receive`).
